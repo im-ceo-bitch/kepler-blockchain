@@ -1,0 +1,101 @@
+name: Spider Chain v0.2 - verified ZIP upgrade
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: spider-chain-upgrade
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Validate patch and prepare isolated candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f spider-chain-v02-update.zip || { echo 'Missing spider-chain-v02-update.zip in repository root'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/spider-candidate"
+          cp -a . "$RUNNER_TEMP/spider-candidate/repo"
+          python3 - <<'PY'
+          import zipfile, pathlib, shutil, os
+          archive = pathlib.Path('spider-chain-v02-update.zip')
+          allowed = {
+              'Cargo.toml', 'README.md',
+              'src/address.rs', 'src/lib.rs', 'src/main.rs', 'src/node.rs',
+              'src/rpc.rs', 'src/storage.rs', 'tests/node_v02.rs',
+              'docs/RPC_V02.md', 'docs/WALLET_COMPATIBILITY.md',
+              'docs/ROADMAP.md', 'docs/THREAT_MODEL.md', 'docs/PROTOCOL.md',
+              'integration/SpiderRPCClient.swift',
+          }
+          target = pathlib.Path(os.environ['RUNNER_TEMP']) / 'spider-candidate/repo'
+          with zipfile.ZipFile(archive) as z:
+              files = [x for x in z.infolist() if not x.is_dir()]
+              names = [f.filename for f in files]
+              if set(names) != allowed or len(names) != len(allowed):
+                  raise SystemExit('ZIP content mismatch; aborting without touching main')
+              if sum(f.file_size for f in files) > 3_000_000:
+                  raise SystemExit('Patch too large')
+              for f in files:
+                  name = f.filename
+                  path = pathlib.PurePosixPath(name)
+                  if path.is_absolute() or '..' in path.parts or f.file_size > 600_000:
+                      raise SystemExit('Unsafe archive path or size')
+                  mode = (f.external_attr >> 16) & 0o170000
+                  if mode == 0o120000:
+                      raise SystemExit('Symlinks not allowed')
+                  output = target.joinpath(*path.parts)
+                  output.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(f) as stream, output.open('wb') as dst:
+                      shutil.copyfileobj(stream, dst)
+          print('Validated exactly', len(allowed), 'patch files')
+          PY
+      - name: Format, compile and test BEFORE modifying main
+        shell: bash
+        working-directory: ${{ runner.temp }}/spider-candidate/repo
+        run: |
+          set -euo pipefail
+          cargo fmt --all
+          cargo check --all-targets
+          cargo test --all-targets
+          cargo clippy --all-targets
+          cargo run --bin spider-node -- demo
+      - name: Commit only verified source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, shutil, os, zipfile
+          with zipfile.ZipFile('spider-chain-v02-update.zip') as z:
+              names = [x.filename for x in z.infolist() if not x.is_dir()]
+          candidate = pathlib.Path(os.environ['RUNNER_TEMP']) / 'spider-candidate/repo'
+          for name in names:
+              src = candidate / name
+              dst = pathlib.Path(name)
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dst)
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git rm -f spider-chain-v02-update.zip
+          git add Cargo.toml README.md src/address.rs src/lib.rs src/main.rs src/node.rs src/rpc.rs src/storage.rs tests/node_v02.rs docs/RPC_V02.md docs/WALLET_COMPATIBILITY.md docs/ROADMAP.md docs/THREAT_MODEL.md docs/PROTOCOL.md integration/SpiderRPCClient.swift
+          if git diff --cached --quiet; then
+            echo 'Already installed; no changes.'
+            exit 0
+          fi
+          git commit -m 'Spider Chain v0.2: durable local devnet and loopback RPC'
+          git push origin HEAD:main
+          echo 'Verified Spider Chain v0.2 committed to main.'
