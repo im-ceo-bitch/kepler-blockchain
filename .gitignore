@@ -1,0 +1,11 @@
+/target
+.env
+*.pem
+*.key
+*.seed
+*.wallet
+*.db
+*.sqlite
+*.sqlite3
+node-data/
+.DS_Store

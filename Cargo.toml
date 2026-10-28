@@ -1,0 +1,27 @@
+[package]
+name = "spider-chain"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Spider Chain: independent Layer-1 protocol prototype (research/devnet only)"
+
+[lib]
+name = "spider_chain"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spider-node"
+path = "src/main.rs"
+
+[dependencies]
+bech32 = "0.9.1"
+ed25519-dalek = "2.2.0"
+hex = "0.4.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.8"
+
+[profile.release]
+overflow-checks = true
+lto = true
+codegen-units = 1
