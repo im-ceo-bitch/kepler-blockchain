@@ -1,10 +1,11 @@
-//! Spider Protocol v0.3 research implementation.
-//! NOT production ready: local P2P block sync only; no BFT, VM or real USDT.
+//! Spider Protocol v0.4 research implementation.
+//! NOT production ready: offline BFT research kernel only; no live finality, VM or real USDT.
 #![forbid(unsafe_code)]
 
 pub mod address;
 pub mod block;
 pub mod codec;
+pub mod consensus;
 pub mod crypto;
 pub mod ledger;
 pub mod node;

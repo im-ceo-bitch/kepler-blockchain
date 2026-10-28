@@ -46,3 +46,8 @@
 Localhost-only framed TCP messaging, genesis/version handshake, bounded block requests, local block replication and one-hop signed transaction relay. No BFT or finality. For practical examples see [P2P_V03.md](P2P_V03.md).
 
 Next: integrate a consensus state machine with peer/validator identity, signed votes, fork safety, WAL, independent adversarial tests and formal specification. No public network before review.
+
+
+## v0.4 checkpoint (offline SpiderBFT research kernel)
+
+New vote and certificate format with weighted >2/3 validation and durable per-height signing guard. Not a complete consensus algorithm. Follow-up requires model checking, nil votes, round changes, proposer selection, peer vote gossip and consensus-gated durable storage.
