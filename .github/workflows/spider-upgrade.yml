@@ -1,101 +1,150 @@
-name: Spider Chain v0.2 - verified ZIP upgrade
+# SPIDER CHAIN — one permanent ZIP installer.
+# File location: .github/workflows/spider-upgrade.yml
+# Every future patch must be named spider-update.zip and uploaded to repository root.
+# Do not include .github/ files in the ZIP: GitHub's default GITHUB_TOKEN cannot modify workflows.
+name: Spider Chain — ZIP Installer
 
 on:
+  push:
+    paths:
+      - 'spider-update.zip'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: spider-chain-upgrade
+  group: spider-zip-installer-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  upgrade:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  verify-and-install:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - name: Checkout repository
+      - name: Checkout existing code without storing write token
         uses: actions/checkout@v4
         with:
-          persist-credentials: true
-      - name: Rust toolchain
+          persist-credentials: false
+
+      - name: Validate ZIP and extract to isolated staging directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import shutil
+          import stat
+          import zipfile
+
+          archive = Path('spider-update.zip')
+          if not archive.is_file():
+              raise SystemExit('Missing spider-update.zip in repository root. Upload the ZIP first.')
+          if archive.stat().st_size > 30 * 1024 * 1024:
+              raise SystemExit('Archive is larger than the 30 MiB limit.')
+
+          output_root = Path(os.environ['RUNNER_TEMP']) / 'spider-patch'
+          output_root.mkdir(parents=True, exist_ok=True)
+          manifest = Path(os.environ['RUNNER_TEMP']) / 'spider-patch-files.txt'
+          files = []
+          seen = set()
+          total_size = 0
+          safe_name = re.compile(r'^[A-Za-z0-9._/+-]+$')
+
+          with zipfile.ZipFile(archive) as z:
+              infos = z.infolist()
+              if not infos or len(infos) > 500:
+                  raise SystemExit('ZIP must contain 1–500 entries.')
+              for info in infos:
+                  name = info.filename
+                  if not name or not safe_name.fullmatch(name) or '\\' in name:
+                      raise SystemExit(f'Invalid ZIP member name: {name!r}')
+                  pieces = name.rstrip('/').split('/')
+                  if any(p in ('', '.', '..') for p in pieces):
+                      raise SystemExit(f'Unsafe path: {name!r}')
+                  path = PurePosixPath(name)
+                  if path.is_absolute() or any(p in ('.git', '.github') for p in pieces):
+                      raise SystemExit(f'Protected Git/GitHub path is forbidden: {name!r}')
+                  if info.is_dir():
+                      continue
+                  if name == 'spider-update.zip':
+                      raise SystemExit('ZIP cannot contain the ZIP itself.')
+                  mode = stat.S_IFMT(info.external_attr >> 16)
+                  if mode not in (0, stat.S_IFREG):
+                      raise SystemExit(f'Symlinks/special files are forbidden: {name!r}')
+                  if info.file_size > 8 * 1024 * 1024:
+                      raise SystemExit(f'Individual file is too large: {name!r}')
+                  total_size += info.file_size
+                  if total_size > 100 * 1024 * 1024:
+                      raise SystemExit('Uncompressed patch is too large.')
+                  key = name.casefold()
+                  if key in seen:
+                      raise SystemExit(f'Duplicate or colliding ZIP member: {name!r}')
+                  seen.add(key)
+                  files.append(name)
+                  destination = output_root.joinpath(*pieces)
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(info) as src, destination.open('wb') as dst:
+                      shutil.copyfileobj(src, dst)
+          if not files:
+              raise SystemExit('ZIP contains no files.')
+          manifest.write_text('\n'.join(sorted(files)) + '\n', encoding='utf-8')
+          print(f'Validated {len(files)} files ({total_size} uncompressed bytes).')
+          PY
+
+      - name: Build temporary candidate without touching main
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/spider-candidate"
+          rsync -a --exclude='.git' --exclude='spider-update.zip' ./ "$RUNNER_TEMP/spider-candidate/"
+          cp -a "$RUNNER_TEMP/spider-patch/." "$RUNNER_TEMP/spider-candidate/"
+
+      - name: Install stable Rust and tools
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Validate patch and prepare isolated candidate
+
+      - name: Check formatting, compilation, tests, and lints
+        working-directory: ${{ runner.temp }}/spider-candidate
         shell: bash
         run: |
           set -euo pipefail
-          test -f spider-chain-v02-update.zip || { echo 'Missing spider-chain-v02-update.zip in repository root'; exit 1; }
-          mkdir -p "$RUNNER_TEMP/spider-candidate"
-          cp -a . "$RUNNER_TEMP/spider-candidate/repo"
-          python3 - <<'PY'
-          import zipfile, pathlib, shutil, os
-          archive = pathlib.Path('spider-chain-v02-update.zip')
-          allowed = {
-              'Cargo.toml', 'README.md',
-              'src/address.rs', 'src/lib.rs', 'src/main.rs', 'src/node.rs',
-              'src/rpc.rs', 'src/storage.rs', 'tests/node_v02.rs',
-              'docs/RPC_V02.md', 'docs/WALLET_COMPATIBILITY.md',
-              'docs/ROADMAP.md', 'docs/THREAT_MODEL.md', 'docs/PROTOCOL.md',
-              'integration/SpiderRPCClient.swift',
-          }
-          target = pathlib.Path(os.environ['RUNNER_TEMP']) / 'spider-candidate/repo'
-          with zipfile.ZipFile(archive) as z:
-              files = [x for x in z.infolist() if not x.is_dir()]
-              names = [f.filename for f in files]
-              if set(names) != allowed or len(names) != len(allowed):
-                  raise SystemExit('ZIP content mismatch; aborting without touching main')
-              if sum(f.file_size for f in files) > 3_000_000:
-                  raise SystemExit('Patch too large')
-              for f in files:
-                  name = f.filename
-                  path = pathlib.PurePosixPath(name)
-                  if path.is_absolute() or '..' in path.parts or f.file_size > 600_000:
-                      raise SystemExit('Unsafe archive path or size')
-                  mode = (f.external_attr >> 16) & 0o170000
-                  if mode == 0o120000:
-                      raise SystemExit('Symlinks not allowed')
-                  output = target.joinpath(*path.parts)
-                  output.parent.mkdir(parents=True, exist_ok=True)
-                  with z.open(f) as stream, output.open('wb') as dst:
-                      shutil.copyfileobj(stream, dst)
-          print('Validated exactly', len(allowed), 'patch files')
-          PY
-      - name: Format, compile and test BEFORE modifying main
-        shell: bash
-        working-directory: ${{ runner.temp }}/spider-candidate/repo
-        run: |
-          set -euo pipefail
-          cargo fmt --all
+          cargo fmt --all -- --check
           cargo check --all-targets
           cargo test --all-targets
           cargo clippy --all-targets
-          cargo run --bin spider-node -- demo
-      - name: Commit only verified source files
+
+      - name: Apply verified patch, delete ZIP, and push as one commit
         shell: bash
+        env:
+          GH_PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib, shutil, os, zipfile
-          with zipfile.ZipFile('spider-chain-v02-update.zip') as z:
-              names = [x.filename for x in z.infolist() if not x.is_dir()]
-          candidate = pathlib.Path(os.environ['RUNNER_TEMP']) / 'spider-candidate/repo'
-          for name in names:
-              src = candidate / name
-              dst = pathlib.Path(name)
-              dst.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(src, dst)
+          import os
+          import shutil
+          from pathlib import Path
+          root = Path.cwd().resolve()
+          patch = Path(os.environ['RUNNER_TEMP']) / 'spider-patch'
+          manifest = Path(os.environ['RUNNER_TEMP']) / 'spider-patch-files.txt'
+          for name in manifest.read_text(encoding='utf-8').splitlines():
+              target = root / name
+              if any(part.is_symlink() for part in (target, *target.parents) if part != root and root in part.parents):
+                  raise SystemExit(f'Refusing to overwrite path containing a symlink: {name}')
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(patch / name, target)
           PY
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git rm -f spider-chain-v02-update.zip
-          git add Cargo.toml README.md src/address.rs src/lib.rs src/main.rs src/node.rs src/rpc.rs src/storage.rs tests/node_v02.rs docs/RPC_V02.md docs/WALLET_COMPATIBILITY.md docs/ROADMAP.md docs/THREAT_MODEL.md docs/PROTOCOL.md integration/SpiderRPCClient.swift
-          if git diff --cached --quiet; then
-            echo 'Already installed; no changes.'
-            exit 0
-          fi
-          git commit -m 'Spider Chain v0.2: durable local devnet and loopback RPC'
-          git push origin HEAD:main
-          echo 'Verified Spider Chain v0.2 committed to main.'
+          while IFS= read -r file; do
+            git add -- "$file"
+          done < "$RUNNER_TEMP/spider-patch-files.txt"
+          git rm -f -- spider-update.zip
+          git commit -m 'chore(spider): install verified ZIP update and remove archive'
+          AUTH=$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" push origin HEAD:main
+          echo 'SUCCESS: patch installed and ZIP deleted from main in the same commit.'
