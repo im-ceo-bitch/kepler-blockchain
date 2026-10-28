@@ -1,3 +1,19 @@
+# Spider Chain v0.3 (Research / DEVNET Only)
+
+> **Not production software.** This project is a locally testable research implementation of the Spider Protocol. No validator consensus, finality, real USDT, audited cryptography implementation or secure public networking. **Do not use with real funds.**
+
+## v0.3 — Local P2P transport and block synchronization
+
+- Versioned bounded-length TCP P2P messages (localhost only)
+- Handshake checks protocol version, chain ID and exact Genesis hash
+- Receive a signed devnet transaction and create an **unfinalized** test block
+- Sync blocks to another node after independently checking the block and state
+- Reject different Genesis, divergent histories and corrupt messages
+- Persistence and loopback JSON RPC from v0.2 retained
+- Independent integration tests for two nodes, restart recovery and forks
+
+Read [docs/P2P_V03.md](docs/P2P_V03.md) for commands and security limitations.
+
 # SPIDER CHAIN
 
 **Spider Protocol v0.1 — independent Layer-1 research implementation.**
@@ -91,3 +107,24 @@ The current archive is **source code**, not a remotely created GitHub repository
 6. **Stage 6 — Mainnet only after security & legal review:** frozen spec, genesis allocation, launches under independent validation.
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md), [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) [`docs/DECISIONS.md`](docs/DECISIONS.md), [`docs/SPIDERBFT.md`](docs/SPIDERBFT.md) and [`docs/SPIDER_VM.md`](docs/SPIDER_VM.md).
+
+## New in v0.2 — local node foundation
+
+This release adds **single-process local Devnet** components, not distributed SpiderBFT:
+
+- Durable numbered block files and strict replay verification from a fixed `genesis.json`.
+- Files synced before an HTTP success response; invalid or missing blocks cause recovery failure.
+- One-process `LOCK` for state directory; no automatic stale-lock takeover.
+- Loopback-only JSON RPC on `127.0.0.1:7741` with bounded request sizes.
+- Submit **signed** devnet transfers, view balances/nonces, manually produce a local block.
+- Integration contract and a read-only Swift reference client in `integration/`.
+
+```bash
+cargo test --all-targets
+cargo run --bin spider-node -- serve ./spider-devnet-data 7741
+# second terminal:
+curl http://127.0.0.1:7741/v1/status
+```
+
+Consult `docs/RPC_V02.md` and `docs/WALLET_COMPATIBILITY.md` before connecting any client.
+**No P2P / BFT, no finality, no production USDT, no $1 fee peg. Never use for real value.**

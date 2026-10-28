@@ -1,6 +1,6 @@
 //! User-readable addresses: Bech32m, 20-byte SHA-256 public-key digest, HRP "spider".
-use bech32::{FromBase32, ToBase32, Variant};
 use crate::codec::hash;
+use bech32::{FromBase32, ToBase32, Variant};
 
 pub const HRP: &str = "spider";
 

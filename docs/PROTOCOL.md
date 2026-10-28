@@ -1,4 +1,4 @@
-# Spider Protocol v0.1 — Research Specification
+# Spider Protocol v0.2 — Research Specification
 
 **Status:** unreviewed experimental draft; not mainnet consensus specification.
 
@@ -40,7 +40,7 @@ For each block: `height`, `prev_hash`, `timestamp_ms`, `transactions`, `transact
 - Block hash: domain-separated SHA-256 over height, parent hash, timestamp, transaction tree hash and state hash, with fixed binary field ordering.
 - Blocks can be constructed locally and independently verified by replay. A valid *local* block is **not** consensus-finalized or globally authoritative.
 
-No P2P sync or validators in this version. Timestamp is caller-supplied and only checked to be non-decreasing. Network-time handling needs a future consensus design.
+No P2P sync or validators in this version. v0.2 local node can durably persist replay-verified blocks and serve loopback-only RPC. Timestamp is caller-supplied and only checked to be non-decreasing. Network-time handling needs a future consensus design.
 
 ## Economics / real USDT
 

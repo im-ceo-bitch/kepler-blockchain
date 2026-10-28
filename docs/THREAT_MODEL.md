@@ -1,6 +1,6 @@
 # Spider Security Threat Model — Initial Draft
 
-**Security status:** exploratory, not audited. Not for real assets.
+**Security status:** exploratory, not audited. Not for real assets. v0.2 stores blocks on disk and provides loopback RPC, but has NO P2P or finality.
 
 ## In scope today
 
@@ -17,9 +17,9 @@
 ## Not protected today
 
 - **Consensus failure:** no SpiderBFT exists. There is no distributed finality or byzantine quorum.
-- **Persistent storage:** all data is in memory; process restarts lose local state.
+- **Storage:** v0.2 replays durable local block files, but has no audited transactional DB, no snapshots, no backup strategy, and no full disk-fault tests.
 - **Private key theft:** fixed sample private keys are public; no encrypted key store or hardware wallet integration.
-- **Denial of service:** no authenticated peers, network traffic limits, mempool quotas, or gas scheduling beyond fixed transfer cost.
+- **Denial of service:** RPC is loopback-only with bounded bodies and a 128-transfer queue, but no public-safe authentication, rate limits, peer validation, or network consensus.
 - **Double sign / validator compromise:** not applicable until validators are implemented; must add slashing-protection database.
 - **Time/rollback attacks:** caller-supplied timestamps, no trusted block-clock/fork-choice.
 - **Supply and economics:** no real token issuance, governance, security budget or staking economics.

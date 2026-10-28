@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::{codec, tx::SignedTransfer};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Block {

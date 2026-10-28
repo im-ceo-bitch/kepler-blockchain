@@ -12,10 +12,12 @@
 
 ## Stage 2: Real node engineering
 
-- [ ] Persistent transactional database, crash recovery, genesis signing, snapshot/replay.
+- [x] Initial single-node durable block files, fixed-genesis validation and replay (v0.2, not production transactional DB).
+- [ ] Harden persistent store for mainnet: transactional database, snapshots, crash/fault injection, genesis governance.
 - [ ] Wire encoding with bounded lengths, authenticated peer handshake.
 - [ ] P2P discovery and block/transaction gossip, DoS defense.
-- [ ] RPC, light-client proofs, canonical Merkle state structure.
+- [x] Local loopback-only research JSON RPC (v0.2).
+- [ ] Authenticated remote RPC, light-client proofs, canonical Merkle state structure.
 
 ## Stage 3: Consensus and economic safeguards
 
@@ -37,3 +39,10 @@
 - [ ] External BTC/ETH/SOL wallet engines independent from Spider Chain.
 - [ ] Legitimate issuer integration for real USDT when authorized and feasible.
 - [ ] Adversarial/fuzz/network testing; independent audit and regulatory review.
+
+
+## v0.3 P2P research transport (October 2026)
+
+Localhost-only framed TCP messaging, genesis/version handshake, bounded block requests, local block replication and one-hop signed transaction relay. No BFT or finality. For practical examples see [P2P_V03.md](P2P_V03.md).
+
+Next: integrate a consensus state machine with peer/validator identity, signed votes, fork safety, WAL, independent adversarial tests and formal specification. No public network before review.
