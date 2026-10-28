@@ -1,14 +1,34 @@
+# Spider Chain CI. Runs for source changes, not for uploading the installer archive.
+# The ZIP Installer already compiles and tests the staged candidate before applying it.
 name: Spider Chain — Rust checks
+
 on:
   push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'tests/**'
+      - 'test-vectors/**'
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'tests/**'
+      - 'test-vectors/**'
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   rust-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -16,8 +36,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Format on CI runner (non-gating)
-        run: cargo fmt --all
+      - name: Check formatting
+        run: cargo fmt --all -- --check
       - name: Build
         run: cargo check --all-targets
       - name: Run tests
