@@ -1,59 +1,94 @@
-# ONE-TIME bootstrap for a new private GitHub repository named spider-chain.
-# Upload this file to .github/workflows/bootstrap.yml in the spider-chain repository.
-# Then upload spider-chain-v01.zip WITHOUT unpacking to the root of the repository.
-# The workflow extracts the archive, commits its contents, and deletes itself.
-name: Import Spider Chain initial ZIP
+# Spider Chain ZIP importer v2.
+# Place this file at .github/workflows/bootstrap.yml (REPLACE previous file).
+# Keep spider-chain-v01.zip in repository root. Run manually from Actions.
+# Important: the built-in GITHUB_TOKEN cannot create/update/delete workflow files.
+# Therefore this importer NEVER modifies .github/workflows/.
+name: Import Spider Chain ZIP
+
 on:
-  push:
-    paths:
-      - 'spider-chain-v01.zip'
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   import:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Securely extract root ZIP
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Extract Spider Chain source safely
         shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
-          import pathlib, stat, zipfile
-          archive = pathlib.Path('spider-chain-v01.zip')
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import stat
+          import zipfile
+
+          archive = Path('spider-chain-v01.zip')
           if not archive.is_file():
-              raise SystemExit('Missing spider-chain-v01.zip in repository root')
-          root = pathlib.Path.cwd()
+              raise SystemExit('ERROR: spider-chain-v01.zip not found in repository root')
+
+          root = Path.cwd().resolve()
+          count = 0
+          skipped = 0
+          total_size = 0
           with zipfile.ZipFile(archive) as z:
-              files = z.infolist()
-              if len(files) > 500:
-                  raise SystemExit('Too many archive files')
-              for item in files:
-                  name = item.filename
-                  path = pathlib.PurePosixPath(name)
-                  if (not name or path.is_absolute() or '\\' in name
-                      or any(part in ('..', '.git') for part in path.parts)
-                      or stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK):
-                      raise SystemExit(f'Unsafe archive member: {name!r}')
+              members = z.infolist()
+              if len(members) > 500:
+                  raise SystemExit('ERROR: too many files in ZIP')
+              for item in members:
+                  raw = item.filename
+                  path = PurePosixPath(raw)
+                  if (not raw or path.is_absolute() or '\\' in raw or
+                      any(x in ('..', '.', '.git') for x in path.parts) or
+                      stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK):
+                      raise SystemExit(f'ERROR: unsafe ZIP member {raw!r}')
+                  if not path.parts:
+                      continue
+                  if path.parts[0] == '.github' and len(path.parts) > 1 and path.parts[1] == 'workflows':
+                      print(f'Skipping workflow: {raw} (upload this file manually after import)')
+                      skipped += 1
+                      continue
                   if item.is_dir():
                       continue
                   if item.file_size > 2_000_000:
-                      raise SystemExit('Oversized archive entry')
+                      raise SystemExit(f'ERROR: ZIP member too large {raw!r}')
+                  total_size += item.file_size
+                  if total_size > 20_000_000:
+                      raise SystemExit('ERROR: ZIP too large')
                   target = root.joinpath(*path.parts)
                   target.parent.mkdir(parents=True, exist_ok=True)
-                  with z.open(item) as src, target.open('wb') as dst:
-                      import shutil
-                      shutil.copyfileobj(src, dst)
-          print('Spider Chain source extracted.')
+                  with z.open(item) as inp, target.open('wb') as out:
+                      shutil.copyfileobj(inp, out)
+                  count += 1
+
+          archive.unlink()
+          print(f'Extracted {count} files; skipped {skipped} GitHub workflow files.')
           PY
-          rm spider-chain-v01.zip
-          rm -f .github/workflows/bootstrap.yml
-      - name: Commit initial source and remove bootstrap
+
+      - name: Commit code (without modifying workflows)
         shell: bash
         run: |
+          set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
-          git commit -m 'feat: import Spider Protocol v0.1' || true
-          git push
+          if git diff --cached --name-only | grep -q '^\.github/workflows/'; then
+            echo '::error::Workflow files unexpectedly changed: refusing unsafe push.'
+            exit 1
+          fi
+          if git diff --cached --quiet; then
+            echo 'No source changes to commit.'
+            exit 0
+          fi
+          git commit -m 'feat: import Spider Protocol v0.1 source'
+          echo 'Pushing Spider Chain sources to repository...'
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo 'SUCCESS: Spider Chain source imported. Check repository Code tab.'
