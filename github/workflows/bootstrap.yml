@@ -1,1 +1,59 @@
-
+# ONE-TIME bootstrap for a new private GitHub repository named spider-chain.
+# Upload this file to .github/workflows/bootstrap.yml in the spider-chain repository.
+# Then upload spider-chain-v01.zip WITHOUT unpacking to the root of the repository.
+# The workflow extracts the archive, commits its contents, and deletes itself.
+name: Import Spider Chain initial ZIP
+on:
+  push:
+    paths:
+      - 'spider-chain-v01.zip'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Securely extract root ZIP
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, stat, zipfile
+          archive = pathlib.Path('spider-chain-v01.zip')
+          if not archive.is_file():
+              raise SystemExit('Missing spider-chain-v01.zip in repository root')
+          root = pathlib.Path.cwd()
+          with zipfile.ZipFile(archive) as z:
+              files = z.infolist()
+              if len(files) > 500:
+                  raise SystemExit('Too many archive files')
+              for item in files:
+                  name = item.filename
+                  path = pathlib.PurePosixPath(name)
+                  if (not name or path.is_absolute() or '\\' in name
+                      or any(part in ('..', '.git') for part in path.parts)
+                      or stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK):
+                      raise SystemExit(f'Unsafe archive member: {name!r}')
+                  if item.is_dir():
+                      continue
+                  if item.file_size > 2_000_000:
+                      raise SystemExit('Oversized archive entry')
+                  target = root.joinpath(*path.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(item) as src, target.open('wb') as dst:
+                      import shutil
+                      shutil.copyfileobj(src, dst)
+          print('Spider Chain source extracted.')
+          PY
+          rm spider-chain-v01.zip
+          rm -f .github/workflows/bootstrap.yml
+      - name: Commit initial source and remove bootstrap
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'feat: import Spider Protocol v0.1' || true
+          git push
