@@ -6,7 +6,8 @@ pub const HRP: &str = "spider";
 
 pub fn from_public_key(public_key: &[u8; 32]) -> String {
     let digest = hash(public_key);
-    bech32::encode(HRP, digest[..20].to_base32(), Variant::Bech32m)
+    let payload: &[u8] = &digest[..20];
+    bech32::encode(HRP, payload.to_base32(), Variant::Bech32m)
         .expect("fixed Spider address encoding")
 }
 
