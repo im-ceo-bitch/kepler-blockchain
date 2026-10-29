@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, io, net::SocketAddr, process::ExitCode};
 use ed25519_dalek::SigningKey;
 use spider_chain::{
     address,
+    bft_wire::{self, BftMessage},
+    consensus::{Validator, ValidatorSet, VoteGuard, VoteStep},
     ledger::{Account, Asset, Genesis, Ledger},
     node::LocalNode,
     p2p, rpc,
@@ -68,8 +70,8 @@ fn demo() -> Result<(), Box<dyn std::error::Error>> {
     .sign(&alice);
     let block = ledger.make_block(vec![transfer], 1_800_000_003_000)?;
     ledger.apply_block(block)?;
-    println!("SPIDER CHAIN v0.3 — LOCAL DEMO ONLY");
-    println!("NOT a network, not audited, no BFT/P2P, no real USDT or monetary value.");
+    println!("SPIDER CHAIN v0.4.2 — LOCAL DEMO ONLY");
+    println!("NOT distributed BFT finality, not audited, no real USDT or monetary value.");
     println!("Chain: {} | Height: {}", DEVNET_CHAIN_ID, ledger.height());
     println!("Alice: {alice_addr} | Bob: {bob_addr}");
     println!(
@@ -79,6 +81,23 @@ fn demo() -> Result<(), Box<dyn std::error::Error>> {
     println!("Fee paid: {} SPD atomic units", ledger.fee_pool_spd);
     println!("This fee is not pegged to USD.");
     Ok(())
+}
+
+/// Research-only deterministic validator keys (71..=74); NEVER use in a real network.
+fn bft_test_context() -> Result<(ValidatorSet, String), Box<dyn std::error::Error>> {
+    let ledger = Ledger::from_genesis(test_genesis())?;
+    let block = ledger.make_block(Vec::new(), 1_800_000_003_000)?;
+    let members = (71u8..=74)
+        .map(|byte| {
+            let key = SigningKey::from_bytes(&[byte; 32]);
+            Validator {
+                public_key: hex::encode(key.verifying_key().to_bytes()),
+                power: 1,
+            }
+        })
+        .collect();
+    let set = ValidatorSet::new(ledger.chain_id, ledger.genesis_hash, members)?;
+    Ok((set, block.hash))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -171,6 +190,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        Some("bft-receive") => {
+            let port = args
+                .next()
+                .ok_or("usage: spider-node bft-receive <port> <sessions>")?
+                .parse::<u16>()?;
+            let sessions = args
+                .next()
+                .ok_or("missing session count")?
+                .parse::<usize>()?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            let (set, hash) = bft_test_context()?;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+            println!(
+                "SpiderBFT research listener 127.0.0.1:{port}; public TEST keys, NO finality."
+            );
+            let inbox = bft_wire::serve_sessions(listener, set, 1, 0, sessions)
+                .map_err(io::Error::other)?;
+            println!(
+                "Recorded {} votes and {} timeouts; 3-of-4 prevote QC: {}",
+                inbox.vote_count(),
+                inbox.timeout_count(),
+                inbox.vote_certificate(VoteStep::Prevote, &hash).is_some()
+            );
+            Ok(())
+        }
+        Some("bft-send-vote") => {
+            let port = args
+                .next()
+                .ok_or(
+                    "usage: spider-node bft-send-vote <port> <validator-index-1..4> <guard-dir>",
+                )?
+                .parse::<u16>()?;
+            let index = args
+                .next()
+                .ok_or("missing validator index")?
+                .parse::<u8>()?;
+            if !(1..=4).contains(&index) {
+                return Err("validator index must be 1..4".into());
+            }
+            let dir = args.next().ok_or("missing signing guard directory")?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            let key = SigningKey::from_bytes(&[70u8 + index; 32]);
+            let (set, hash) = bft_test_context()?;
+            let guard = VoteGuard::open(dir)?;
+            let vote = guard.prevote(&set, &key, 1, 0, &hash)?;
+            let address: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+            let fresh = bft_wire::send(address, &set, 1, 0, BftMessage::Vote(vote))
+                .map_err(io::Error::other)?;
+            println!("Authenticated research prevote delivered, newly recorded: {fresh}");
+            Ok(())
+        }
         Some("serve") => {
             let dir = args
                 .next()
@@ -186,13 +260,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rpc::serve(node, port)
         }
         _ => {
-            println!("SPIDER CHAIN v0.3 — research/devnet only");
+            println!("SPIDER CHAIN v0.4.2 — research/devnet only");
             println!("  spider-node demo");
             println!("  spider-node serve ./spider-devnet-data [7741]");
             println!("  spider-node dev-send ./peer-a");
             println!("  spider-node dev-block ./peer-a");
             println!("  spider-node peer-serve ./peer-a [7742]");
             println!("  spider-node peer-sync ./peer-b 7742 [128]");
+            println!("  spider-node bft-receive 7755 3");
+            println!("  spider-node bft-send-vote 7755 1 ./research-guard-1");
+            println!("  spider-node bft-send-vote 7755 2 ./research-guard-2");
+            println!("  spider-node bft-send-vote 7755 3 ./research-guard-3");
             println!("All listeners bind 127.0.0.1; P2P has no BFT finality, no real money.");
             Ok(())
         }

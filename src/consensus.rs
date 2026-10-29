@@ -188,7 +188,7 @@ impl SignedVote {
         bytes
     }
 
-    fn verify(&self, set: &ValidatorSet) -> Result<u64, ConsensusError> {
+    pub fn verify(&self, set: &ValidatorSet) -> Result<u64, ConsensusError> {
         if self.chain_id != set.chain_id
             || self.genesis_hash != set.genesis_hash
             || self.validator_set_hash != set.hash()
@@ -421,4 +421,147 @@ pub fn verify_candidate(
         &proposed.hash,
     )?;
     Ok(())
+}
+
+/// Authenticated, non-finalizing evidence that a validator has timed out in a
+/// research round. This does not allow unlocking a vote for a conflicting block.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedTimeout {
+    pub chain_id: String,
+    pub genesis_hash: String,
+    pub validator_set_hash: String,
+    pub height: u64,
+    pub round: u32,
+    pub signer: String,
+    pub signature: String,
+}
+
+impl SignedTimeout {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"SPIDER/BFT/TIMEOUT/V1\0".to_vec();
+        codec::push_str(&mut bytes, &self.chain_id);
+        codec::push_str(&mut bytes, &self.genesis_hash);
+        codec::push_str(&mut bytes, &self.validator_set_hash);
+        codec::push_u64(&mut bytes, self.height);
+        codec::push_u64(&mut bytes, u64::from(self.round));
+        codec::push_str(&mut bytes, &self.signer);
+        bytes
+    }
+
+    pub fn verify(&self, set: &ValidatorSet) -> Result<u64, ConsensusError> {
+        if self.chain_id != set.chain_id
+            || self.genesis_hash != set.genesis_hash
+            || self.validator_set_hash != set.hash()
+            || self.height == 0
+            || self.round > MAX_VOTE_ROUND
+        {
+            return Err(invalid(
+                "timeout belongs to different network, height or round",
+            ));
+        }
+        let key = fixed_hex::<32>(&self.signer)?;
+        let sig = fixed_hex::<64>(&self.signature)?;
+        let power = set
+            .voting_power(&self.signer)
+            .ok_or_else(|| invalid("unknown timeout signer"))?;
+        if !crypto::verify(&key, &self.signing_bytes(), &sig) {
+            return Err(invalid("invalid timeout signature"));
+        }
+        Ok(power)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimeoutCertificate {
+    pub votes: Vec<SignedTimeout>,
+}
+
+impl TimeoutCertificate {
+    /// A strict weighted >2/3 quorum is required to advance to the next round.
+    pub fn verify(
+        &self,
+        set: &ValidatorSet,
+        height: u64,
+        round: u32,
+    ) -> Result<u128, ConsensusError> {
+        set.ensure_valid()?;
+        if height == 0
+            || round > MAX_VOTE_ROUND
+            || self.votes.is_empty()
+            || self.votes.len() > set.members.len()
+        {
+            return Err(invalid("invalid timeout certificate shape"));
+        }
+        let mut keys = BTreeSet::new();
+        let mut power = 0u128;
+        for vote in &self.votes {
+            if vote.height != height || vote.round != round || !keys.insert(vote.signer.as_str()) {
+                return Err(invalid(
+                    "timeout certificate contains a wrong height, round or duplicate signer",
+                ));
+            }
+            power = power
+                .checked_add(u128::from(vote.verify(set)?))
+                .ok_or_else(|| invalid("timeout power overflow"))?;
+        }
+        if power * 3 <= set.total_power() * 2 {
+            return Err(invalid("timeout certificate lacks >2/3 voting power"));
+        }
+        Ok(power)
+    }
+}
+
+impl VoteGuard {
+    /// Persist a canonical timeout record before signing. Distinct file names
+    /// bind height and round; corrupted or mismatched records fail closed.
+    pub fn timeout(
+        &self,
+        set: &ValidatorSet,
+        signing_key: &SigningKey,
+        height: u64,
+        round: u32,
+    ) -> Result<SignedTimeout, ConsensusError> {
+        set.ensure_valid()?;
+        if height == 0 || round > MAX_VOTE_ROUND {
+            return Err(invalid("invalid timeout height/round"));
+        }
+        let signer = hex::encode(signing_key.verifying_key().to_bytes());
+        if set.voting_power(&signer).is_none() {
+            return Err(invalid("timeout signer not in validator set"));
+        }
+        let mut vote = SignedTimeout {
+            chain_id: set.chain_id.clone(),
+            genesis_hash: set.genesis_hash.clone(),
+            validator_set_hash: set.hash(),
+            height,
+            round,
+            signer,
+            signature: String::new(),
+        };
+        let bytes = vote.signing_bytes();
+        let path = self
+            .directory
+            .join(format!("timeout-{height:020}-{round:07}.bin"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                File::open(&self.directory)?.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = File::open(&path)?;
+                if file.metadata()?.len() > LOCK_FILE_CAP {
+                    return Err(invalid("timeout record too large"));
+                }
+                let mut previous = Vec::new();
+                file.take(LOCK_FILE_CAP + 1).read_to_end(&mut previous)?;
+                if previous != bytes {
+                    return Err(invalid("timeout record corrupted or conflicting"));
+                }
+            }
+            Err(e) => return Err(ConsensusError::Io(e)),
+        }
+        vote.signature = hex::encode(crypto::sign(signing_key, &bytes));
+        Ok(vote)
+    }
 }

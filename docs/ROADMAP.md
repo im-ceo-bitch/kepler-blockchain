@@ -51,3 +51,5 @@ Next: integrate a consensus state machine with peer/validator identity, signed v
 ## v0.4 checkpoint (offline SpiderBFT research kernel)
 
 New vote and certificate format with weighted >2/3 validation and durable per-height signing guard. Not a complete consensus algorithm. Follow-up requires model checking, nil votes, round changes, proposer selection, peer vote gossip and consensus-gated durable storage.
+
+- SpiderBFT v0.4.1 research: signed timeout quorums and in-process four-validator round simulation (not network consensus).

@@ -1,9 +1,9 @@
 [package]
 name = "spider-chain"
-version = "0.4.0"
+version = "0.4.2"
 edition = "2021"
 publish = false
-description = "Spider Chain: independent Layer-1 research devnet with offline SpiderBFT vote/certificate safety kernel"
+description = "Spider Chain: independent Layer-1 research devnet with SpiderBFT authenticated loopback transport and certificate research"
 
 [lib]
 name = "spider_chain"

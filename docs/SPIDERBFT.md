@@ -40,3 +40,7 @@ cargo clippy --all-targets
 ```
 
 This is a **Spider-owned** prototype, not Cosmos SDK, CometBFT or any imported consensus engine. It still uses standard Ed25519, SHA-256 and serde libraries, as previously agreed.
+
+## v0.4.1 follow-up
+
+See [BFT_ROUNDS_V041.md](BFT_ROUNDS_V041.md) for signed timeouts, strictly weighted timeout certificates and deterministic four-validator round simulation. These additions do **not** grant liveness or block finality.

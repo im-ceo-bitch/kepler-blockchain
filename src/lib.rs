@@ -1,8 +1,10 @@
-//! Spider Protocol v0.4 research implementation.
-//! NOT production ready: offline BFT research kernel only; no live finality, VM or real USDT.
+//! Spider Protocol v0.4.2 research implementation.
+//! NOT production ready: deterministic BFT round research only; no live finality, VM or real USDT.
 #![forbid(unsafe_code)]
 
 pub mod address;
+pub mod bft_rounds;
+pub mod bft_wire;
 pub mod block;
 pub mod codec;
 pub mod consensus;
