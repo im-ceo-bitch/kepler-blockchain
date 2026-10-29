@@ -8,7 +8,7 @@ use spider_chain::{
     bft_rounds,
     bft_session::JournalSession,
     bft_wire::{self, BftMessage},
-    consensus::{Validator, ValidatorSet, VoteGuard, VoteStep},
+    consensus::{Certificate, Validator, ValidatorSet, VoteGuard, VoteStep},
     ledger::{Account, Asset, Genesis, Ledger},
     node::LocalNode,
     p2p, rpc,
@@ -73,7 +73,7 @@ fn demo() -> Result<(), Box<dyn std::error::Error>> {
     .sign(&alice);
     let block = ledger.make_block(vec![transfer], 1_800_000_003_000)?;
     ledger.apply_block(block)?;
-    println!("SPIDER CHAIN v0.4.3 — LOCAL DEMO ONLY");
+    println!("SPIDER CHAIN v0.5.0 — LOCAL DEMO ONLY");
     println!("NOT distributed BFT finality, not audited, no real USDT or monetary value.");
     println!("Chain: {} | Height: {}", DEVNET_CHAIN_ID, ledger.height());
     println!("Alice: {alice_addr} | Bob: {bob_addr}");
@@ -210,7 +210,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let journal =
                 JournalSession::open(path, ledger, set, 0, None).map_err(io::Error::other)?;
             let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-            println!("SpiderBFT v0.4.3 RESEARCH receiver; public TEST keys, localhost only.");
+            println!("SpiderBFT v0.5.0 RESEARCH receiver; public TEST keys, localhost only.");
             let saved = bft_wire::serve_journal_sessions(listener, journal, sessions)
                 .map_err(io::Error::other)?;
             println!(
@@ -300,9 +300,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let guard = VoteGuard::open(dir)?;
             let vote = guard.prevote(&set, &key, 1, 0, &hash)?;
             let address: SocketAddr = format!("127.0.0.1:{port}").parse()?;
-            let fresh = bft_wire::send(address, &set, 1, 0, BftMessage::Vote(vote))
+            let fresh = bft_wire::send(address, &set, 1, 0, BftMessage::Vote(vote.clone()))
                 .map_err(io::Error::other)?;
             println!("Authenticated research prevote delivered, newly recorded: {fresh}");
+            // Emit the signed evidence only after successful network delivery.
+            // This fixture uses publicly known Devnet keys; never use it with funds.
+            println!("SPIDER_PREVOTE_JSON={}", serde_json::to_string(&vote)?);
+            Ok(())
+        }
+        Some("bft-send-precommit") => {
+            // Deliberately a research-only CLI. This signer requires a full,
+            // externally supplied and independently verified prevote QC.
+            let port = args
+                .next()
+                .ok_or("usage: spider-node bft-send-precommit <port> <validator-index-1..4> <guard-dir> <prevote-qc-json>")?
+                .parse::<u16>()?;
+            let index = args
+                .next()
+                .ok_or("missing validator index")?
+                .parse::<u8>()?;
+            if !(1..=4).contains(&index) {
+                return Err("validator index must be 1..4".into());
+            }
+            let dir = args
+                .next()
+                .ok_or("missing durable signing guard directory")?;
+            let path = args.next().ok_or("missing prevote certificate file")?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            // Bound certificate size before parsing untrusted JSON.
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() || metadata.len() > 32 * 1024 {
+                return Err("invalid or oversized prevote certificate file".into());
+            }
+            let bytes = std::fs::read(&path)?;
+            let cert: Certificate = serde_json::from_slice(&bytes)?;
+            let key = SigningKey::from_bytes(&[70u8 + index; 32]);
+            let (set, hash) = bft_test_context()?;
+            // VoteGuard authenticates the QC, checks the round and retains the
+            // height lock on disk *before* a precommit is signed.
+            let guard = VoteGuard::open(dir)?;
+            let precommit = guard.precommit(&set, &key, &cert, 1, 0, &hash)?;
+            let address: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+            let fresh = bft_wire::send(address, &set, 1, 0, BftMessage::Vote(precommit))
+                .map_err(io::Error::other)?;
+            println!("Authenticated research precommit delivered, newly recorded: {fresh}");
+            println!("NO ledger finality; candidate evidence only.");
             Ok(())
         }
         Some("serve") => {
@@ -320,7 +364,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rpc::serve(node, port)
         }
         _ => {
-            println!("SPIDER CHAIN v0.4.3 — research/devnet only");
+            println!("SPIDER CHAIN v0.5.0 — research/devnet only");
             println!("  spider-node demo");
             println!("  spider-node serve ./spider-devnet-data [7741]");
             println!("  spider-node dev-send ./peer-a");
@@ -333,6 +377,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("  spider-node bft-send-vote 7755 1 ./research-guard-1");
             println!("  spider-node bft-send-vote 7755 2 ./research-guard-2");
             println!("  spider-node bft-send-vote 7755 3 ./research-guard-3");
+            println!(
+                "  spider-node bft-send-precommit 7756 3 ./research-guard-3 ./prevote-qc.json"
+            );
             println!("All listeners bind 127.0.0.1; P2P has no BFT finality, no real money.");
             Ok(())
         }
