@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "spider-chain"
-version = "0.4.2"
+version = "0.4.4"
 dependencies = [
  "bech32",
  "ed25519-dalek",

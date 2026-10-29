@@ -53,3 +53,12 @@ Next: integrate a consensus state machine with peer/validator identity, signed v
 New vote and certificate format with weighted >2/3 validation and durable per-height signing guard. Not a complete consensus algorithm. Follow-up requires model checking, nil votes, round changes, proposer selection, peer vote gossip and consensus-gated durable storage.
 
 - SpiderBFT v0.4.1 research: signed timeout quorums and in-process four-validator round simulation (not network consensus).
+
+
+## v0.4.3 research checkpoint
+
+Research protocol: authenticated leader proposals, independent candidate validation, phase-gated prevote/precommit collection, local durable message journals, TCP recovery tests. Not a real validator consensus state machine, not transaction finality, not Mainnet. Next: model-checked cross-round lock/unlock invariants and safe multi-process pacemaker.
+
+
+## v0.4.4 security research milestone
+Conservative persistent round transitions, quorum-derived sticky candidate evidence, exclusive research journal lease, fail-closed recovery. **Not a complete BFT or live finality engine.** See `V044_RELEASE_NOTES.md`.

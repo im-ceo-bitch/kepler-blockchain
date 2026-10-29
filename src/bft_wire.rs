@@ -17,6 +17,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::bft_proposal::SignedProposal;
+use crate::bft_roundbook::RoundBook;
+use crate::bft_session::JournalSession;
 use crate::consensus::{
     Certificate, SignedTimeout, SignedVote, TimeoutCertificate, ValidatorSet, VoteStep,
     MAX_VOTE_ROUND,
@@ -34,6 +37,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
     deny_unknown_fields
 )]
 pub enum BftMessage {
+    Proposal(SignedProposal),
     Vote(SignedVote),
     Timeout(SignedTimeout),
 }
@@ -111,12 +115,14 @@ fn read_frame(stream: &mut TcpStream) -> Result<WireMessage, String> {
 /// Bounded, in-memory *research inbox*, keyed to one height and one round.
 /// Messages are validated individually. An inbox quorum is only evidence of
 /// collected signatures, NOT a rule for durable ledger commitment.
+#[derive(Clone)]
 pub struct BftInbox {
     set: ValidatorSet,
     height: u64,
     round: u32,
     votes: BTreeMap<(bool, String), SignedVote>,
     timeouts: BTreeMap<String, SignedTimeout>,
+    proposal: Option<SignedProposal>,
 }
 
 impl BftInbox {
@@ -131,6 +137,7 @@ impl BftInbox {
             round,
             votes: BTreeMap::new(),
             timeouts: BTreeMap::new(),
+            proposal: None,
         })
     }
 
@@ -138,6 +145,21 @@ impl BftInbox {
     /// rejected rather than quietly counted twice.
     pub fn record(&mut self, message: BftMessage) -> Result<bool, String> {
         match message {
+            BftMessage::Proposal(proposal) => {
+                if proposal.height != self.height || proposal.round != self.round {
+                    return Err("proposal height/round does not match inbox".into());
+                }
+                proposal.verify(&self.set).map_err(|e| e.to_string())?;
+                if let Some(existing) = &self.proposal {
+                    return if existing == &proposal {
+                        Ok(false)
+                    } else {
+                        Err("conflicting signed proposer block".into())
+                    };
+                }
+                self.proposal = Some(proposal);
+                Ok(true)
+            }
             BftMessage::Vote(vote) => {
                 if vote.height != self.height || vote.round != self.round {
                     return Err("vote height/round does not match inbox".into());
@@ -178,6 +200,9 @@ impl BftInbox {
         }
     }
 
+    pub fn proposal(&self) -> Option<&SignedProposal> {
+        self.proposal.as_ref()
+    }
     pub fn vote_count(&self) -> usize {
         self.votes.len()
     }
@@ -241,12 +266,27 @@ pub fn serve_sessions(
 }
 
 fn receive_one(stream: &mut TcpStream, inbox: &mut BftInbox) -> Result<(), String> {
+    let set = inbox.set.clone();
+    let height = inbox.height;
+    let round = inbox.round;
+    receive_one_with(stream, &set, height, round, |message| inbox.record(message))
+}
+
+fn receive_one_with<F>(
+    stream: &mut TcpStream,
+    set: &ValidatorSet,
+    height: u64,
+    round: u32,
+    mut record: F,
+) -> Result<(), String>
+where
+    F: FnMut(BftMessage) -> Result<bool, String>,
+{
     let valid = matches!(read_frame(stream)?, WireMessage::Hello {
-        version, chain_id, genesis_hash, validator_set_hash, height, round,
-    } if version == WIRE_VERSION && chain_id == inbox.set.chain_id &&
-         genesis_hash == inbox.set.genesis_hash &&
-         validator_set_hash == inbox.set.hash() &&
-         height == inbox.height && round == inbox.round);
+        version, chain_id, genesis_hash, validator_set_hash, height: h, round: r,
+    } if version == WIRE_VERSION && chain_id == set.chain_id &&
+         genesis_hash == set.genesis_hash &&
+         validator_set_hash == set.hash() && h == height && r == round);
     if !valid {
         write_frame(
             stream,
@@ -259,7 +299,7 @@ fn receive_one(stream: &mut TcpStream, inbox: &mut BftInbox) -> Result<(), Strin
     write_frame(stream, &WireMessage::HelloAccepted)?;
     match read_frame(stream)? {
         WireMessage::Payload(message) => {
-            let reply = match inbox.record(message) {
+            let reply = match record(message) {
                 Ok(is_new) => WireMessage::Recorded { is_new },
                 Err(reason) => WireMessage::Rejected { reason },
             };
@@ -272,6 +312,67 @@ fn receive_one(stream: &mut TcpStream, inbox: &mut BftInbox) -> Result<(), Strin
             },
         ),
     }
+}
+
+/// Research server with a durable, replay-verified receive journal. The
+/// journal validates proposal execution and vote ordering; no block commits.
+/// Still localhost-only, single-writer and NOT a production consensus node.
+pub fn serve_journal_sessions(
+    listener: TcpListener,
+    mut journal: JournalSession,
+    max_sessions: usize,
+) -> Result<JournalSession, String> {
+    ensure_loopback(listener.local_addr().map_err(|e| e.to_string())?)?;
+    if max_sessions == 0 || max_sessions > 10_000 {
+        return Err("sessions must be between 1 and 10,000".into());
+    }
+    for _ in 0..max_sessions {
+        let (mut stream, remote) = listener.accept().map_err(|e| e.to_string())?;
+        if ensure_loopback(remote).is_err() {
+            continue;
+        }
+        configure(&stream)?;
+        let set = journal.session().validators().clone();
+        let height = journal.session().height();
+        let round = journal.session().round();
+        if let Err(reason) = receive_one_with(&mut stream, &set, height, round, |message| {
+            journal.accept(message)
+        }) {
+            eprintln!("SpiderBFT journal peer rejected: {reason}");
+        }
+    }
+    Ok(journal)
+}
+
+/// Receive authenticated research messages into the crash-replayable
+/// multi-round journal. The caller, not this transport, decides whether to
+/// advance a round; in particular no block is finalized or applied here.
+/// Research-only loopback; one owner for the journal directory.
+pub fn serve_round_book_sessions(
+    listener: TcpListener,
+    mut book: RoundBook,
+    max_sessions: usize,
+) -> Result<RoundBook, String> {
+    ensure_loopback(listener.local_addr().map_err(|e| e.to_string())?)?;
+    if max_sessions == 0 || max_sessions > 10_000 {
+        return Err("sessions must be between 1 and 10,000".into());
+    }
+    for _ in 0..max_sessions {
+        let (mut stream, remote) = listener.accept().map_err(|e| e.to_string())?;
+        if ensure_loopback(remote).is_err() {
+            continue;
+        }
+        configure(&stream)?;
+        let set = book.validators().clone();
+        let height = book.height();
+        let round = book.round();
+        if let Err(reason) = receive_one_with(&mut stream, &set, height, round, |message| {
+            book.accept(message)
+        }) {
+            eprintln!("SpiderBFT round book peer rejected: {reason}");
+        }
+    }
+    Ok(book)
 }
 
 /// Send a signed consensus research message over real TCP to another process.

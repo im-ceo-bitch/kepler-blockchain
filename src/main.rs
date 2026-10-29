@@ -4,6 +4,9 @@ use std::{collections::BTreeMap, io, net::SocketAddr, process::ExitCode};
 use ed25519_dalek::SigningKey;
 use spider_chain::{
     address,
+    bft_proposal::SignedProposal,
+    bft_rounds,
+    bft_session::JournalSession,
     bft_wire::{self, BftMessage},
     consensus::{Validator, ValidatorSet, VoteGuard, VoteStep},
     ledger::{Account, Asset, Genesis, Ledger},
@@ -70,7 +73,7 @@ fn demo() -> Result<(), Box<dyn std::error::Error>> {
     .sign(&alice);
     let block = ledger.make_block(vec![transfer], 1_800_000_003_000)?;
     ledger.apply_block(block)?;
-    println!("SPIDER CHAIN v0.4.2 — LOCAL DEMO ONLY");
+    println!("SPIDER CHAIN v0.4.3 — LOCAL DEMO ONLY");
     println!("NOT distributed BFT finality, not audited, no real USDT or monetary value.");
     println!("Chain: {} | Height: {}", DEVNET_CHAIN_ID, ledger.height());
     println!("Alice: {alice_addr} | Bob: {bob_addr}");
@@ -190,6 +193,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        Some("bft-research-serve") => {
+            let path = args
+                .next()
+                .ok_or("usage: spider-node bft-research-serve <journal-file> <port> <sessions>")?;
+            let port = args.next().ok_or("missing research port")?.parse::<u16>()?;
+            let sessions = args
+                .next()
+                .ok_or("missing session count")?
+                .parse::<usize>()?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            let ledger = Ledger::from_genesis(test_genesis())?;
+            let (set, _) = bft_test_context()?;
+            let journal =
+                JournalSession::open(path, ledger, set, 0, None).map_err(io::Error::other)?;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+            println!("SpiderBFT v0.4.3 RESEARCH receiver; public TEST keys, localhost only.");
+            let saved = bft_wire::serve_journal_sessions(listener, journal, sessions)
+                .map_err(io::Error::other)?;
+            println!(
+                "Research phase {:?}, proposal count {}, votes {}, timeouts {}.",
+                saved.session().phase(),
+                saved.session().proposal_count(),
+                saved.session().vote_count(),
+                saved.session().timeout_count()
+            );
+            println!("NO LEDGER FINALITY; this is a research journal, not production consensus.");
+            Ok(())
+        }
+        Some("bft-send-proposal") => {
+            let port = args
+                .next()
+                .ok_or("usage: spider-node bft-send-proposal <port> <guard-dir>")?
+                .parse::<u16>()?;
+            let dir = args
+                .next()
+                .ok_or("missing durable proposer guard directory")?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            let ledger = Ledger::from_genesis(test_genesis())?;
+            let candidate = ledger.make_block(Vec::new(), 1_800_000_003_000)?;
+            let (set, _) = bft_test_context()?;
+            let expected = bft_rounds::proposer(&set, 1, 0)?;
+            let key = (71u8..=74)
+                .map(|byte| SigningKey::from_bytes(&[byte; 32]))
+                .find(|key| hex::encode(key.verifying_key().to_bytes()) == expected)
+                .ok_or("missing test proposer")?;
+            let proposal =
+                SignedProposal::sign(&set, &key, &VoteGuard::open(dir)?, &ledger, 0, candidate)?;
+            let address: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+            let fresh = bft_wire::send(address, &set, 1, 0, BftMessage::Proposal(proposal))
+                .map_err(io::Error::other)?;
+            println!("Authenticated RESEARCH proposal delivered; newly recorded: {fresh}");
+            Ok(())
+        }
         Some("bft-receive") => {
             let port = args
                 .next()
@@ -260,7 +320,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rpc::serve(node, port)
         }
         _ => {
-            println!("SPIDER CHAIN v0.4.2 — research/devnet only");
+            println!("SPIDER CHAIN v0.4.3 — research/devnet only");
             println!("  spider-node demo");
             println!("  spider-node serve ./spider-devnet-data [7741]");
             println!("  spider-node dev-send ./peer-a");
@@ -268,6 +328,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("  spider-node peer-serve ./peer-a [7742]");
             println!("  spider-node peer-sync ./peer-b 7742 [128]");
             println!("  spider-node bft-receive 7755 3");
+            println!("  spider-node bft-research-serve ./research-session.wal 7756 4");
+            println!("  spider-node bft-send-proposal 7756 ./leader-signing-guard");
             println!("  spider-node bft-send-vote 7755 1 ./research-guard-1");
             println!("  spider-node bft-send-vote 7755 2 ./research-guard-2");
             println!("  spider-node bft-send-vote 7755 3 ./research-guard-3");

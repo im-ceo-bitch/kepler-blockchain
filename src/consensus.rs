@@ -314,6 +314,34 @@ impl VoteGuard {
         }
     }
 
+    /// Reserve a proposed block in the same durable per-height anti-equivocation
+    /// store used by prevotes and precommits. Public test keys only in Devnet.
+    pub(crate) fn reserve_candidate(
+        &self,
+        set: &ValidatorSet,
+        signing_key: &SigningKey,
+        height: u64,
+        block_hash: &str,
+    ) -> Result<(), ConsensusError> {
+        set.ensure_valid()?;
+        fixed_hex::<32>(block_hash)?;
+        if height == 0 {
+            return Err(invalid("invalid proposal height"));
+        }
+        let signer = hex::encode(signing_key.verifying_key().to_bytes());
+        if set.voting_power(&signer).is_none() {
+            return Err(invalid("proposer not a validator"));
+        }
+        self.lock_height(SignedHeightLock {
+            chain_id: set.chain_id.clone(),
+            genesis_hash: set.genesis_hash.clone(),
+            validator_set_hash: set.hash(),
+            signer,
+            height,
+            block_hash: block_hash.to_owned(),
+        })
+    }
+
     fn sign(
         &self,
         set: &ValidatorSet,
