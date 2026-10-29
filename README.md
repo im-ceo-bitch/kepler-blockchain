@@ -65,3 +65,7 @@ integration tests across four separate receivers. See
 - Expanded regression tests cover restarts, damaged history, conflicting round proposals and 4-validator quorum intersection.
 
 See [v0.4.4 release notes](docs/V044_RELEASE_NOTES.md). The GitHub CI build has **not** been verified in this environment.
+
+## v0.4.5 Research verification gate
+
+Four **separate** loopback SpiderBFT research receiver processes and a bounded exhaustive weighted quorum prerequisite check are added to existing Rust CI tests. These checks are not proof of live BFT safety or finality. See [v0.4.5 gate](docs/V045_PROCESS_AND_SAFETY_GATE.md).
