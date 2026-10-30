@@ -1,0 +1,2 @@
+# Test-only Ed25519 dependency. Not imported by the Spider Rust node or wallet.
+cryptography>=42,<47
