@@ -1,8 +1,10 @@
+> **v0.5.2 Phase-2 research:** added signed NIL/block prevotes and precommits, a local anti-equivocation signing journal, strict weighted QCs, a non-finalizing round-rule model and 11 Rust regression tests. Legacy VoteGuard and live monetary behavior remain untouched. See [phase-2 specification](docs/SPIDERBFT_PHASE2_V052.md) and [release notes](docs/V052_RELEASE_NOTES.md).
+
 > **v0.5.1 BFT design safety gate:** an executable model exposes a current liveness blocker: first-prevote height locks can permanently stall four honest validators. No production finality has been enabled. See [design analysis](docs/SPIDERBFT_PHASE2_DESIGN_V051.md) and [release notes](docs/V051_RELEASE_NOTES.md).
 
 > **v0.5.0 research milestone:** added separate-process proposal/prevote/precommit integration harness. This is **NOT** autonomous distributed consensus, block finality, smart contracts, or mainnet. See [v0.5 release notes](docs/V050_RELEASE_NOTES.md).
 
-# Spider Chain v0.4.4 — Independent Layer-1 Research Prototype
+# Spider Chain v0.5.2 — Independent Layer-1 Research Prototype
 
 **STATUS: DEVNET RESEARCH ONLY — NOT A LIVE BLOCKCHAIN OR REAL-MONEY SYSTEM.**
 
