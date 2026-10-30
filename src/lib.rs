@@ -13,6 +13,7 @@ pub mod block;
 pub mod codec;
 pub mod consensus;
 pub mod crypto;
+pub mod finality_gate;
 pub mod ledger;
 pub mod node;
 pub mod p2p;

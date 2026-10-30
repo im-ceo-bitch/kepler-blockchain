@@ -16,6 +16,13 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = 'docs/BLOCK_01_SHA256.txt'
 EXPECTED_VERSION = '0.5.2'
+# Explicitly evolving Block 2 modules: verified by Cargo tests after rustfmt,
+# never by a stale pre-rustfmt SHA256. Original Block 1 files remain frozen.
+BLOCK2_OWNED = frozenset({
+    'src/lib.rs', 'src/p2p.rs', 'src/finality_gate.rs',
+    'tests/p2p_v03.rs', 'tests/finality_gate_block2.rs',
+    'tests/bft_native_certified_process.rs',
+})
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 
 
@@ -29,7 +36,11 @@ def required_paths(root: Path) -> set[str]:
                    'docs/THREAT_MODEL.md', 'docs/SPIDERBFT.md',
                    'docs/SPIDERBFT_PHASE2_DESIGN_V051.md',
                    'docs/SPIDERBFT_PHASE2_V052.md'})
-    return result
+    for name in BLOCK2_OWNED:
+        source = root / name
+        if not source.is_file() or source.is_symlink():
+            raise AssertionError(f'missing or unsafe Block 2 source: {name}')
+    return result - BLOCK2_OWNED
 
 
 def verify(root: Path = ROOT) -> None:

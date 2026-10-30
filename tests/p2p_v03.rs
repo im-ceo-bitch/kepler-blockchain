@@ -97,22 +97,23 @@ fn tx(
 }
 
 #[test]
-fn two_independent_nodes_transfer_and_sync_after_restart() {
+fn two_independent_nodes_sync_explicit_unfinalized_demo_block_and_restart() {
     let a = TempDir::new();
     let b = TempDir::new();
     let (genesis, key, sender, receiver) = genesis();
-    let server_node = LocalNode::open(&a.0, genesis.clone()).unwrap();
+    // Only a local, explicitly invoked DEVNET action may produce a block.
+    // This block has NO distributed finality and MUST NOT carry real value.
+    let mut server_node = LocalNode::open(&a.0, genesis.clone()).unwrap();
+    let signed = tx(&key, &sender, &receiver, 100_000_000_000, 0);
+    server_node.submit(signed).unwrap();
+    let block = server_node.produce_block().unwrap();
+    assert_eq!(block.height, 1);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = listener.local_addr().unwrap();
-    // 1 session to send transaction, 1 status, 1 block download.
-    let server = std::thread::spawn(move || serve_sessions(listener, server_node, Some(3)));
+    // One status session, one block download session.
+    let server = std::thread::spawn(move || serve_sessions(listener, server_node, Some(2)));
 
     let mut follower = LocalNode::open(&b.0, genesis.clone()).unwrap();
-    let signed = tx(&key, &sender, &receiver, 100_000_000_000, 0);
-    let expected_id = signed.id();
-    let (accepted_id, accepted_height) = submit_to_peer(&follower, peer, signed).unwrap();
-    assert_eq!(accepted_id, expected_id);
-    assert_eq!(accepted_height, 1);
     assert_eq!(follower.store.ledger.balance(&receiver, TEST_DOLLAR), 0);
     let report = sync_from(&mut follower, peer, 128).unwrap();
     assert_eq!(report.imported_blocks, 1);
@@ -135,6 +136,26 @@ fn two_independent_nodes_transfer_and_sync_after_restart() {
         follower.store.ledger.balance(&receiver, TEST_DOLLAR),
         100_000_000_000
     );
+}
+
+#[test]
+fn remote_submit_fails_closed_without_creating_block() {
+    let a = TempDir::new();
+    let b = TempDir::new();
+    let (genesis, key, sender, receiver) = genesis();
+    let server_node = LocalNode::open(&a.0, genesis.clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || serve_sessions(listener, server_node, Some(1)));
+    let follower = LocalNode::open(&b.0, genesis.clone()).unwrap();
+    let signed = tx(&key, &sender, &receiver, 100_000, 0);
+    let err = submit_to_peer(&follower, peer, signed).unwrap_err();
+    assert!(err.contains("no BFT commit path"), "{err}");
+    server.join().unwrap().unwrap();
+    // Re-opening the source after the rejection verifies durable state was not changed.
+    let reopened = LocalNode::open(&a.0, genesis).unwrap();
+    assert_eq!(reopened.store.ledger.height(), 0);
+    assert_eq!(reopened.store.ledger.balance(&receiver, TEST_DOLLAR), 0);
 }
 
 #[test]

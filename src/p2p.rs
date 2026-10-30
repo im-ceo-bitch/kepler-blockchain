@@ -1,7 +1,9 @@
 //! Spider P2P v0.3: deliberately loopback-only, untrusted, one-hop devnet transport.
 //!
-//! This is NOT a consensus protocol. A received block can pass local state
-//! validation without being globally finalized. Never connect real funds.
+//! This is NOT a consensus protocol. Block sync remains an explicitly
+//! UNFINALIZED legacy devnet operation. Remote transaction submission is
+//! rejected, never converted to an unsigned-by-consensus block.
+//! Never connect real funds.
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -111,7 +113,7 @@ fn configure(stream: &TcpStream) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn incoming(stream: &mut TcpStream, node: &mut LocalNode) -> Result<(), String> {
+fn incoming(stream: &mut TcpStream, node: &LocalNode) -> Result<(), String> {
     let first = read_message(stream)?;
     let ledger = &node.store.ledger;
     match first {
@@ -157,21 +159,12 @@ fn incoming(stream: &mut TcpStream, node: &mut LocalNode) -> Result<(), String> 
                 .cloned();
             Message::Block { block }
         }
-        Message::Submit { transaction } => {
-            // UNSAFE for production: demo producer creates a local block without
-            // BFT signatures. This is explicitly for two-node functional tests.
-            match node.submit(transaction) {
-                Ok(transaction_id) => match node.produce_block() {
-                    Ok(block) => Message::Accepted {
-                        transaction_id,
-                        height: block.height,
-                        block_hash: block.hash,
-                    },
-                    Err(error) => return Err(format!("fatal local block commit: {error}")),
-                },
-                Err(error) => Message::Error {
-                    reason: format!("transaction rejected: {error}"),
-                },
+        Message::Submit { transaction: _ } => {
+            // FAIL CLOSED: a remote peer cannot create a local block. The
+            // legacy Submit wire message is retained solely for a clear
+            // rejection. This node has no verified BFT commit pathway yet.
+            Message::Error {
+                reason: "P2P transaction submission disabled: no BFT commit path".into(),
             }
         }
         _ => Message::Error {
@@ -185,7 +178,7 @@ fn incoming(stream: &mut TcpStream, node: &mut LocalNode) -> Result<(), String> 
 /// allows deterministic tests to stop the server without background threads.
 pub fn serve_sessions(
     listener: TcpListener,
-    mut node: LocalNode,
+    node: LocalNode,
     max_sessions: Option<usize>,
 ) -> Result<(), String> {
     let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -194,10 +187,7 @@ pub fn serve_sessions(
     for connection in listener.incoming() {
         let mut stream = connection.map_err(|e| e.to_string())?;
         configure(&stream)?;
-        if let Err(error) = incoming(&mut stream, &mut node) {
-            if error.starts_with("fatal local block commit:") {
-                return Err(error);
-            }
+        if let Err(error) = incoming(&mut stream, &node) {
             eprintln!("Spider P2P rejected connection: {error}");
         }
         accepted += 1;
@@ -323,8 +313,9 @@ pub fn sync_from(
     })
 }
 
-/// Submit a signed devnet transfer to a loopback peer. The peer creates a
-/// local unfinalized block immediately; this is NOT consensus or mainnet relay.
+/// Legacy devnet client API retained only to exercise the explicit rejection.
+/// Network transactions cannot create blocks until a verified BFT commit
+/// pipeline is implemented; always returns an error against updated peers.
 pub fn submit_to_peer(
     node: &LocalNode,
     peer: SocketAddr,

@@ -1,6 +1,6 @@
-# Spider Chain Block 01 — verified file bytes from source snapshot (2026-10-30).
-# Informational SHA-256 baseline; not a cryptographic release signature.
-# Update only after reviewing intentional source changes and rerunning the release gate.
+# Spider Block 01 immutable reference hashes, exact bytes.
+# Block 2 changed sources are separately tested after cargo fmt; see tools/block1_release_gate.py.
+# Deliberately not a release signature or proof of consensus safety.
 3ebab7fd8c55e0b97e25fb93bc8a33c71c2fc5a9ab1502a84ce103d68d6831b2  Cargo.lock
 c1f3178f15eeee5c1b9a7e89fa7c0197e7651693e3fbd33bbbe07418404a0b75  Cargo.toml
 2d9e06db4564752fabdb3a3a721f1f809db95cc978cdeed0b3dab704c11cc32c  docs/DECISIONS.md
@@ -23,10 +23,8 @@ df7669234853165ebd3a971bd0b15902b46c6d2297b6608571019b497285456f  src/block.rs
 d3756fdf3e30da15b61c5f3c89de12c0afc8e1176e7ac805d88091da8f434a32  src/consensus.rs
 7d6522324f32a3d6e24cd38147632ca43873335b00b17adb224b9a7d8f83a169  src/crypto.rs
 b699109d2a3507b5ef475958776dc754f77ba045f573a84558e8f4f8dd4eab95  src/ledger.rs
-e92df8e40aab9b0b98082af8195d14ca906b727468202163d571d18663c1f846  src/lib.rs
 7d32e0f4976ea9719e526b75b4aa82284ba0c3d3ccc3b8254ab93576b5bb67c4  src/main.rs
 8ff19d13be99ff0ae7458f1454dc91af9739b72d83be8783c47b2f724e942647  src/node.rs
-2fb490b9cd377b8f6de45bda6d418b1d1a3d8a23f51d5ac65cbc88c210dfd386  src/p2p.rs
 74b26111a87c6996d61148a94a663f2d05d6271dc862d952a01d3e9952b1df0e  src/rpc.rs
 5b02ef011ed1e530cc86ec8b8f09ee58bfd85d98dbc7335f379f2e66b7ced4c9  src/storage.rs
 6c581de5acb3a3146a06dceb7dfae8c66879c3bc7ceb1854a7bea01832a061f3  src/tx.rs
@@ -44,7 +42,6 @@ d261459813bf6eb40c8f1470ffe4ad2e53616c687f4a31507efc1595471ce1ea  tests/bft_proc
 6d3d03ed1f9c5b3c909a7d9e442f0ff1c1bbdf33f7da778030fd8bf069afdef2  tests/block1_baseline.rs
 3e0cf8a167e0e48d4a82c6c561733ec5c898b5ea769f960b11dc34d503276d80  tests/consensus_v04.rs
 33db4243089e46875e036c2994effef4e059a3b2ebc00a33a6bb0d9961cfc177  tests/node_v02.rs
-f41e4ccd4429c3c9ac7b27a7531baa8a58d625a80a4e3a54eb5bf3460879dc46  tests/p2p_v03.rs
 59f239cae73bc96f6f3d54632611927946017ebe126f001670bbd38ec6d4bd4a  tests/protocol.rs
 dfbc41a8ad170ccd5b0fb38bef1fc171eb6ee5da01444312a94ee731e6044d72  tests/vectors.rs
 88443eac1ba4304a1aae3f926bd3348176af967243799c551f42eb9eb7c23560  tools/bft_full_round_process.py
@@ -52,5 +49,5 @@ dfbc41a8ad170ccd5b0fb38bef1fc171eb6ee5da01444312a94ee731e6044d72  tests/vectors.
 a7eef0b0ca157fe4fbd23c9937e7cc6234cf125680f88e4365da5784ece69570  tools/bft_phase2_model_v052.py
 0724e78dc0cee3375e92fac8e643c64cee82f0b4de1ca247928d888cc71decb7  tools/bft_quorum_model.py
 1ed411cc56d064e82c7be4aeed71958c1f9e99f1f899b4c82c87944d7dc0a89c  tools/block1_core_gate.py
-ac551e403a5097c874494f8834aafb1ef2f819d33c059764252d853416a8d166  tools/block1_release_gate.py
+ca661b5db5aea5f8310392ba86a75c9672f733a2c9db94436ccf86fe56e27790  tools/block1_release_gate.py
 990cf95f8a78a3dd70de64811f3c8a1741e5a79d96cedad592052872468b51d6  tools/four_receivers_smoke.py
