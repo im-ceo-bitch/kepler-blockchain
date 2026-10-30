@@ -131,6 +131,8 @@ def run(root: Path = ROOT) -> None:
     require('127.0.0.1' in (root / 'src/p2p.rs').read_text(encoding='utf8'), 'P2P loopback-only guard removed')
     require('local_only_not_consensus_final' in (root / 'src/rpc.rs').read_text(encoding='utf8'), 'RPC finality disclaimer removed')
     require('real_usdt' in (root / 'src/rpc.rs').read_text(encoding='utf8'), 'RPC real-USDT status was removed')
+    from block1_release_gate import verify as verify_release_baseline
+    verify_release_baseline(root)
     print('PASS Block 1 baseline: independent Bech32m, TX preimages/TXIDs, negative mutations, Cargo lock & devnet boundaries')
     print('SCOPE: static/cryptographic fixture gate; not Rust compilation, BFT proof, or security audit')
 

@@ -73,7 +73,7 @@ fn demo() -> Result<(), Box<dyn std::error::Error>> {
     .sign(&alice);
     let block = ledger.make_block(vec![transfer], 1_800_000_003_000)?;
     ledger.apply_block(block)?;
-    println!("SPIDER CHAIN v0.5.0 — LOCAL DEMO ONLY");
+    println!("SPIDER CHAIN v0.5.2 — LOCAL DEMO ONLY");
     println!("NOT distributed BFT finality, not audited, no real USDT or monetary value.");
     println!("Chain: {} | Height: {}", DEVNET_CHAIN_ID, ledger.height());
     println!("Alice: {alice_addr} | Bob: {bob_addr}");
@@ -364,7 +364,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rpc::serve(node, port)
         }
         _ => {
-            println!("SPIDER CHAIN v0.5.0 — research/devnet only");
+            println!("SPIDER CHAIN v0.5.2 — research/devnet only");
             println!("  spider-node demo");
             println!("  spider-node serve ./spider-devnet-data [7741]");
             println!("  spider-node dev-send ./peer-a");

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Spider Block 01 explicit reproducibility guard, not a cryptographic release signature.
+
+This manifest records the source snapshot for Block 01. Any intentional change
+in later blocks must create a new reviewed baseline; never silently bypass a
+failed integrity gate or edit expected checksums without inspecting the diff.
+Uses Python standard library only and runs as part of the Rust baseline test.
+"""
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+import hashlib
+import re
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = 'docs/BLOCK_01_SHA256.txt'
+EXPECTED_VERSION = '0.5.2'
+VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
+
+
+def required_paths(root: Path) -> set[str]:
+    result = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
+              'test-vectors/transfer-v1.json',
+              'integration/SpiderRPCClient.swift'}
+    for dirname, glob in [('src', '*.rs'), ('tests', '*.rs'), ('tools', '*.py')]:
+        result.update(p.relative_to(root).as_posix() for p in (root / dirname).glob(glob))
+    result.update({'docs/PROTOCOL.md', 'docs/DECISIONS.md',
+                   'docs/THREAT_MODEL.md', 'docs/SPIDERBFT.md',
+                   'docs/SPIDERBFT_PHASE2_DESIGN_V051.md',
+                   'docs/SPIDERBFT_PHASE2_V052.md'})
+    return result
+
+
+def verify(root: Path = ROOT) -> None:
+    actual_paths = required_paths(root)
+    assert actual_paths, 'empty source set'
+    digest_file = root / MANIFEST
+    parsed: dict[str, str] = {}
+    for line in digest_file.read_text(encoding='utf-8').splitlines():
+        if not line or line.startswith('#'):
+            continue
+        match = VALID_LINE.fullmatch(line)
+        if match is None:
+            raise AssertionError('invalid baseline checksum entry')
+        sha, path = match.groups()
+        normalized = PurePosixPath(path)
+        if normalized.is_absolute() or '..' in normalized.parts or str(normalized) != path:
+            raise AssertionError(f'unsafe path in baseline: {path}')
+        if path in parsed:
+            raise AssertionError(f'duplicate baseline entry: {path}')
+        parsed[path] = sha
+    if actual_paths != set(parsed):
+        missing = sorted(actual_paths - parsed.keys())
+        stale = sorted(parsed.keys() - actual_paths)
+        raise AssertionError(f'baseline file set drift; missing={missing}; stale={stale}')
+    for name, expected in sorted(parsed.items()):
+        source = root / name
+        if not source.is_file() or source.is_symlink():
+            raise AssertionError(f'not a regular baseline file: {name}')
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        if digest != expected:
+            raise AssertionError(f'SHA-256 mismatch: {name}: expected {expected} actual {digest}')
+
+    cargo = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
+    cargo_lock = tomllib.loads((root / 'Cargo.lock').read_text(encoding='utf-8'))
+    packages = [p for p in cargo_lock['package'] if p['name'] == 'spider-chain']
+    if cargo['package']['version'] != EXPECTED_VERSION or len(packages) != 1 or packages[0]['version'] != EXPECTED_VERSION:
+        raise AssertionError('Cargo version mismatch with reviewed Block 01 release')
+    readme = (root / 'README.md').read_text(encoding='utf-8')
+    if 'Spider Chain v0.5.2' not in readme:
+        raise AssertionError('README version does not match release')
+    if 'SPIDER CHAIN v0.5.2' not in (root / 'src/main.rs').read_text(encoding='utf-8'):
+        raise AssertionError('CLI version does not match release')
+    for evidence in ('NOT production ready', 'no live finality'):
+        if evidence not in (root / 'src/lib.rs').read_text(encoding='utf-8'):
+            raise AssertionError(f'missing devnet-only boundary: {evidence}')
+    print(f'PASS Spider Block 01 integrity: {len(parsed)} files, SHA-256, Cargo and release identity')
+    print('SCOPE: reproducible local baseline; does not constitute a digital signature, Rust build or security audit')
+
+
+if __name__ == '__main__':
+    verify()

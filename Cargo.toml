@@ -1,6 +1,6 @@
 [package]
 name = "spider-chain"
-version = "0.4.4"
+version = "0.5.2"
 edition = "2021"
 publish = false
 description = "Spider Chain: independent Layer-1 research devnet with SpiderBFT crash-replayable research round sequencing, conservative locks and authenticated loopback transport"

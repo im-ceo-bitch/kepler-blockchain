@@ -1,64 +1,39 @@
-# Spider Chain — Block 01: Core stabilization & release baseline
+# Spider Chain — Block 01: Core stability acceptance record
 
-**Status:** candidate; requires green GitHub `verify-and-install` plus independent `rust-ci` checks. Not a public Mainnet release.
+**Status: Release candidate; Block 01 closes only after successful GitHub CI**. This is NOT a mainnet, a security audit, or a claim of autonomous consensus.
 
-## Baseline and provenance
+## Source of truth and reproducibility
 
-- User-uploaded repository: `kepler-blockchain-main.zip` (historical v0.4.4 snapshot).
-- Latest available cumulative candidate: `spider-update.zip` (v0.5.2).
-- Working baseline assembled by overlaying the cumulative candidate **without changing `.github/workflows/`**.
-- This Block 01 patch preserves all existing `src/*.rs`, all existing Rust tests, all dependencies, and the existing install process. Only adds a small Rust test wrapper, Python stdlib validation and documentation.
-- `Cargo.toml` / `Cargo.lock` remain at version 0.5.2; release versions should not be incremented merely for research/doc updates.
+- Source: latest user-uploaded `kepler-blockchain-main.zip` (not an older locally drafted release).
+- Code identity: `Cargo.toml` and root `Cargo.lock` package version **0.5.2**; README, `src/lib.rs`, and CLI identify the same research snapshot.
+- `docs/BLOCK_01_SHA256.txt` records the actual file hashes of the reviewed release (not obsolete hashes copied from a prior candidate). SHA-256 is a consistency check, **not an authenticated signature**.
+- `tools/block1_release_gate.py` verifies the complete covered file set, content hashes, versions, source boundaries and rejects stale/missing entries.
+- `tools/block1_core_gate.py` invokes this release gate as well as independent address/transaction test vectors, through existing `tests/block1_baseline.rs` during `cargo test`.
+- `spider-update.zip` is generated from this snapshot, with no `.github/` paths; existing installer and CI are unchanged.
 
-## Modules and trust boundaries
-
-| Responsibility | Files | Current boundary |
-|---|---|---|
-| Key/address encoding | `crypto.rs`, `address.rs`, `codec.rs` | Test vectors exist, not independently audited |
-| Transfer/state | `tx.rs`, `ledger.rs`, `block.rs` | Local deterministic accounting only |
-| Local durable node | `storage.rs`, `node.rs` | One machine, replayable blocks, not finality |
-| Local RPC | `rpc.rs` | 127.0.0.1 only; reports non-final balances |
-| Research P2P | `p2p.rs`, `bft_wire.rs` | Loopback-only experimental transport |
-| Legacy BFT research | `consensus.rs`, `bft_rounds.rs`, `bft_session.rs`, `bft_roundbook.rs`, `bft_proposal.rs` | Strict height-wide locking can deadlock |
-| Phase-2 BFT research | `bft_phase2.rs` | Signed NIL, round-scoped votes; **not** connected to block finality |
-| Process entry points | `main.rs` | Devnet/test-only CLI and fixed PUBLIC demo keys |
-
-## Acceptance gate for Block 01
-
-On the actual repository tree in GitHub, require all:
+## Block 01 scope/acceptance
 
 1. `cargo fmt --all -- --check`
 2. `cargo check --locked --all-targets`
-3. `cargo test --locked --all-targets` (includes independent `block1_core_gate.py` through `tests/block1_baseline.rs`)
-4. `cargo clippy --locked --all-targets` (existing baseline; elevate to `-D warnings` only after warnings have been reviewed and resolved)
+3. `cargo test --locked --all-targets` (runs Python independent vectors + release baseline)
+4. `cargo clippy --locked --all-targets`
 5. `cargo run --locked --bin spider-node -- demo`
-6. Demonstrate installation with existing `.github/workflows/spider-upgrade.yml`, automatic removal of the ZIP and clean `main` branch.
+6. `Spider Chain — ZIP Installer` green, archive removed; then explicitly run **Rust checks** (the installer pushes with `GITHUB_TOKEN`, which may not trigger a second workflow).
+7. Revisit `/v1/status`: it must disclose `LOCAL_DEVNET_NOT_FINAL`, `consensus: false`, `real_usdt: false`.
 
-If any fails, **do not mark Block 01 complete**; capture the precise log, fix only the failure and repeat. A green ZIP Installer is evidence for **the commands that actually ran**, not a security audit.
+If any step fails, do not close the block: report the exact compiler/test output, repair the tested candidate and rerun. 
 
-## New independent gate
+## Boundary between experimental consensus and real money
 
-`tools/block1_core_gate.py` uses **only Python's standard library** and reimplements:
+- `consensus.rs`, `bft_rounds.rs`, `bft_roundbook.rs`, `bft_session.rs`, `bft_proposal.rs` and `bft_wire.rs` are **legacy/research** components. Existing height-wide locking may permanently halt after divided honest votes.
+- `bft_phase2.rs` introduces NIL votes and stronger research signer rules, but does **not** prove cross-round safety/liveness and **is not integrated into finalized ledger commitment**.
+- `node.rs`, `storage.rs`, `p2p.rs`, `rpc.rs` remain local development tools, with no automatic network finality. Devnet fixtures and public deterministic signing keys are not safe for real assets.
+- These boundaries are explicit in source/documentation but are not compile-time-enforced capability isolation. That stronger architecture belongs to Block 02.
 
-- the length-prefixed, big-endian transfer signing bytes;
-- transaction ID derivation;
-- Bech32m address derivation/checksum for 20-byte address payloads;
-- mutation tests for amount and address tampering;
-- Cargo manifest / lock version consistency;
-- explicit fail-closed devnet status and loopback transport markers.
+## Known limitations, not falsely closed
 
-It is invoked during `cargo test` by `tests/block1_baseline.rs`. This catches accidental spec drift without introducing another GitHub workflow.
+- Full adversarial review, bounded model checking, independent audits and validator remote-network security have **not** been completed.
+- Actual crash recovery, durability and filesystem atomicity under malicious or power-loss conditions require fault-injection tests.
+- There is no stable monetary policy, production SPD, Spider VM or genuine USDT on Spider Chain.
 
-## Open blockers before Block 02 / autonomous BFT
-
-- Old `VoteGuard` cannot achieve liveness after honest 2-vs-2 splits; **do not wire it into production finality**.
-- `bft_phase2.rs` is currently a research helper; it lacks a fully specified and independently assessed distributed round/lock protocol.
-- No distributed finality; local block commitment is **not** finalized agreement.
-- No independently reviewed validator key custody, crash consistency under adversarial disk operations, light-client proofs, or secure internet-facing transport.
-- No monetary policy approved for production SPD, no genuine USDT on Spider, no production-grade $1-in-SPD price mechanism.
-- Source code uses demo private keys: these are public fixtures and **must never** be funded.
-- The complete security audit, formal BFT review and adversarial testnet remain hard gates before Mainnet.
-
-## Next Block 01 completion deliverable
-
-After green CI, consolidate BFT interfaces under a single explicit research/production boundary **without** breaking existing public fixtures; add repeatable load/recovery tests and review the source for unsafe filesystem and RPC edge cases. Only then accept Block 01 and begin autonomous validator implementation in Block 02.
+**Outcome of Block 01:** a version-consistent reproducible and CI-gated research baseline suitable as the starting point for Block 02; not a secure payment network.
