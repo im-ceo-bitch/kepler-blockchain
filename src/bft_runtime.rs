@@ -4,9 +4,10 @@ use crate::{
     bft_reactor::{Message, Reactor},
     consensus::ValidatorSet,
     ledger::Genesis,
+    tx::SignedTransfer,
 };
 use ed25519_dalek::SigningKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     fs,
@@ -26,6 +27,13 @@ struct Config {
     listen: SocketAddr,
     peers: Vec<SocketAddr>,
     target_height: u64,
+    // Opt-in development-only long-running mode for a local four-validator Wallet lab.
+    #[serde(default)]
+    wallet_devnet_live: bool,
+    #[serde(default)]
+    tx_listen: Option<SocketAddr>,
+    #[serde(default)]
+    wallet_listen: Option<SocketAddr>,
     #[serde(default = "default_timeout")]
     timeout_ms: u64,
     #[serde(default = "default_duration")]
@@ -38,7 +46,53 @@ fn default_duration() -> u64 {
     30000
 }
 const FRAME: usize = 4 * 1024 * 1024;
-fn receive(mut stream: TcpStream) -> Result<Vec<Message>, Box<dyn Error>> {
+const TX_BATCH_LIMIT: usize = 8;
+
+/// A transfer batch is distinct from the existing consensus array wire format,
+/// preserving compatibility with the signed BFT frame tests. Not encrypted;
+/// ONLY permitted between loopback validators inside the private devnet.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBatch {
+    kind: String,
+    transfers: Vec<SignedTransfer>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Incoming {
+    Consensus(Vec<Message>),
+    Transfers(TransferBatch),
+}
+
+/// Re-validate each signed transfer against this validator's candidate ledger.
+/// Replays of known valid transfers are idempotent, not extra voting power.
+/// Returns (newly_queued, invalid_or_stale), never a finality assertion.
+pub fn import_signed_batch(
+    reactor: &mut Reactor,
+    transfers: Vec<SignedTransfer>,
+    timestamp_ms: u64,
+) -> Result<(usize, usize), String> {
+    if transfers.is_empty() || transfers.len() > TX_BATCH_LIMIT {
+        return Err("invalid signed transfer relay batch size".into());
+    }
+    let mut queued = 0usize;
+    let mut rejected = 0usize;
+    for transfer in transfers {
+        let id = transfer.id();
+        if reactor.pending_transfers().iter().any(|old| old.id() == id) {
+            continue;
+        }
+        if reactor.submit(transfer, timestamp_ms).is_ok() {
+            queued += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    Ok((queued, rejected))
+}
+
+fn receive(mut stream: TcpStream) -> Result<Incoming, Box<dyn Error>> {
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
@@ -71,6 +125,12 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
         || c.peers.len() > 16
         || c.timeout_ms < 200
         || c.duration_ms > 300000
+        || (c.wallet_devnet_live && (c.tx_listen.is_none() || c.wallet_listen.is_none()))
+        || c.tx_listen
+            .is_some_and(|a| !a.ip().is_loopback() || a == c.listen || c.peers.contains(&a))
+        || c.wallet_listen.is_some_and(|a| {
+            !a.ip().is_loopback() || a == c.listen || c.peers.contains(&a) || c.tx_listen == Some(a)
+        })
     {
         return Err("private lab requires loopback peers and bounded timers".into());
     }
@@ -86,12 +146,29 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     )?;
     let listener = TcpListener::bind(c.listen)?;
     listener.set_nonblocking(true)?;
+    let tx_listener = match c.tx_listen {
+        Some(addr) => {
+            let listener = TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            Some(listener)
+        }
+        None => None,
+    };
+    let wallet_listener = match c.wallet_listen {
+        Some(addr) => {
+            let listener = TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            Some(listener)
+        }
+        None => None,
+    };
     eprintln!(
-        "VALIDATOR listening on {} with {} peers at height={} round={}",
+        "VALIDATOR listening on {} with {} peers at height={} round={} wallet_devnet_live={}",
         c.listen,
         c.peers.len(),
         reactor.height(),
-        reactor.round()
+        reactor.round(),
+        c.wallet_devnet_live
     );
     let start = Instant::now();
     let mut round_start = Instant::now();
@@ -106,7 +183,7 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     let mut transport_failures = 0u64;
     let mut last_rejection = String::new();
     let mut last_report = Instant::now();
-    while start.elapsed() < Duration::from_millis(c.duration_ms) {
+    while c.wallet_devnet_live || start.elapsed() < Duration::from_millis(c.duration_ms) {
         // Never allow a burst of TCP reads to monopolize the consensus loop.
         // 128 sockets * 500 ms used to risk a 64-second stall before the next
         // local timeout or outgoing quorum message. The bounded queue is drained
@@ -114,10 +191,30 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
         for _ in 0..8 {
             match listener.accept() {
                 Ok((s, _)) => match receive(s) {
-                    Ok(messages) => {
+                    Ok(Incoming::Consensus(messages)) => {
                         for message in messages {
                             match reactor.receive(message) {
                                 Ok(()) => accepted += 1,
+                                Err(reason) => {
+                                    rejected += 1;
+                                    last_rejection = reason;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Incoming::Transfers(batch)) => {
+                        if batch.kind != "signed_transfers_v1" {
+                            rejected += 1;
+                            last_rejection = "invalid transfer relay type".into();
+                        } else {
+                            let timestamp = 1_800_000_000_000
+                                + reactor.height() * 1000
+                                + u64::from(reactor.round());
+                            match import_signed_batch(&mut reactor, batch.transfers, timestamp) {
+                                Ok((queued, invalid)) => {
+                                    accepted += queued as u64;
+                                    rejected += invalid as u64;
+                                }
                                 Err(reason) => {
                                     rejected += 1;
                                     last_rejection = reason;
@@ -147,7 +244,17 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
             round_start = Instant::now();
         }
         let timestamp = 1_800_000_000_000 + reactor.height() * 1000 + u64::from(reactor.round());
+        if let Some(ref local) = tx_listener {
+            // Only verified signed transfers enter the actual BFT candidate pool.
+            // A 202 reply explicitly does not mean a certified commit.
+            let _ = crate::tx_ingress::poll_ingress(local, &mut reactor, timestamp)?;
+        }
         let messages = reactor.tick(timestamp)?;
+        if let Some(ref read_only) = wallet_listener {
+            // Reads are derived directly from the BFT reactor's certified
+            // ledger, not a second simulator or unsynchronized mirror.
+            let _ = crate::certified_rpc::poll_validator_wallet_rpc(read_only, &reactor)?;
+        }
         // Broadcast a complete authenticated snapshot periodically or as soon
         // as the active height/round changes. Flooding the same full vote set
         // every 100 ms stalls slow readers and obscures timeout certificates.
@@ -166,6 +273,22 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
                 }
                 frames.push(bytes);
             }
+            // Relay the bounded pending queue to every static validator.
+            // A future-round leader receives the transfer even when the
+            // first ingress node is not the current proposer. Each peer
+            // independently runs the same validation path on receipt.
+            // Consensus evidence always goes first; pending transfers never
+            // change the finalized ledger or the certified RPC directly.
+            for batch in reactor.pending_transfers().chunks(TX_BATCH_LIMIT) {
+                let bytes = serde_json::to_vec(&TransferBatch {
+                    kind: "signed_transfers_v1".into(),
+                    transfers: batch.to_vec(),
+                })?;
+                if bytes.len() > FRAME {
+                    return Err("transfer relay frame too large".into());
+                }
+                frames.push(bytes);
+            }
             for addr in &c.peers {
                 for frame in &frames {
                     if send(*addr, frame).is_err() {
@@ -176,7 +299,7 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
             last_gossip = Instant::now();
             last_gossip_slot = gossip_slot;
         }
-        if reactor.height() >= c.target_height {
+        if !c.wallet_devnet_live && reactor.height() >= c.target_height {
             let first = *finished.get_or_insert_with(Instant::now);
             // Continue serving finalized evidence to slower validators.
             // A node exiting immediately after its own commit can prevent a
@@ -206,7 +329,7 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     }
     // Reaching the target immediately before the bounded deadline is success,
     // even if the optional post-finality dissemination grace is truncated.
-    if reactor.height() >= c.target_height {
+    if !c.wallet_devnet_live && reactor.height() >= c.target_height {
         println!(
             "CERTIFIED height={} root={}",
             reactor.height(),
@@ -221,4 +344,26 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
         last_rejection, last_frame_error
     )
     .into())
+}
+
+#[cfg(test)]
+mod block3_relay_wire_tests {
+    use super::*;
+
+    #[test]
+    fn signed_transfer_frames_have_a_separate_explicit_wire_type() {
+        let batch = TransferBatch {
+            kind: "signed_transfers_v1".into(),
+            transfers: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&batch).unwrap();
+        let incoming: Incoming = serde_json::from_slice(&bytes).unwrap();
+        match incoming {
+            Incoming::Transfers(actual) => assert_eq!(actual.kind, "signed_transfers_v1"),
+            Incoming::Consensus(_) => panic!("transfer frame parsed as consensus"),
+        }
+        // The legacy signed-consensus array remains valid on the wire.
+        let legacy: Incoming = serde_json::from_slice(b"[]").unwrap();
+        assert!(matches!(legacy, Incoming::Consensus(_)));
+    }
 }

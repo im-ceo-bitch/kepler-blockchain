@@ -35,3 +35,11 @@ pub mod bft_runtime;
 // Block 3: certified-only devnet synchronization; no public peer discovery.
 #[path = "block3/certified_sync.rs"]
 pub mod certified_sync;
+
+// Block 3: loopback-only read RPC for authenticated certified-devnet state.
+#[path = "block3/certified_rpc.rs"]
+pub mod certified_rpc;
+
+// Block 3: local, explicitly unfinalized transaction intake for the BFT reactor.
+#[path = "block3/tx_ingress.rs"]
+pub mod tx_ingress;

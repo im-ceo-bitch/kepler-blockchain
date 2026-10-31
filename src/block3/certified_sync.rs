@@ -7,6 +7,8 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    thread,
     time::Duration,
 };
 
@@ -20,7 +22,9 @@ use crate::{
 const VERSION: u16 = 1;
 const MAX_FRAME: usize = 5 * 1024 * 1024;
 const MAX_IMPORT: u64 = 32;
+const MAX_STAGED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REQUESTS: usize = MAX_IMPORT as usize + 1;
+const MAX_ACTIVE_SESSIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +204,240 @@ pub fn serve_sessions(
         }
     }
     Ok(())
+}
+
+/// Live certified evidence service for the combined devnet daemon. Do not
+/// hold the journal lock while awaiting inbound network frames: simultaneous
+/// syncing peers would otherwise deadlock on each other's journal mutex.
+fn incoming_live(
+    stream: &mut TcpStream,
+    journal: &Arc<Mutex<FinalityJournal>>,
+    validators: &ValidatorSet,
+) -> Result<(), String> {
+    let first = receive(stream)?;
+    let (chain_id, genesis_hash, height) = {
+        let state = journal
+            .lock()
+            .map_err(|_| "certified journal lock poisoned")?;
+        validate_identity(&state, validators)?;
+        (
+            state.ledger.chain_id.clone(),
+            state.ledger.genesis_hash.clone(),
+            state.ledger.height(),
+        )
+    };
+    match first {
+        Frame::Hello {
+            version,
+            chain_id: peer_chain,
+            genesis_hash: peer_genesis,
+            validator_set_hash,
+        } if version == VERSION
+            && peer_chain == chain_id
+            && peer_genesis == genesis_hash
+            && validator_set_hash == validators.hash() => {}
+        _ => {
+            send(
+                stream,
+                &Frame::Error {
+                    reason: "incompatible certified peer identity".into(),
+                },
+            )?;
+            return Ok(());
+        }
+    }
+    send(
+        stream,
+        &Frame::Status {
+            version: VERSION,
+            chain_id,
+            genesis_hash,
+            validator_set_hash: validators.hash(),
+            height,
+        },
+    )?;
+    for _ in 0..MAX_REQUESTS {
+        match receive(stream)? {
+            Frame::GetEvidence { height: requested } if requested > 0 && requested <= height => {
+                let evidence = {
+                    let state = journal
+                        .lock()
+                        .map_err(|_| "certified journal lock poisoned")?;
+                    state.evidence_at(requested)?
+                };
+                send(stream, &Frame::Evidence { evidence })?;
+            }
+            Frame::Done => return Ok(()),
+            _ => {
+                send(
+                    stream,
+                    &Frame::Error {
+                        reason: "invalid or excessive certified proof request".into(),
+                    },
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serve a journal also being updated by an independent verified sync loop.
+/// Each connection has bounded reads, frames, and evidence requests.
+pub fn serve_live_sessions(
+    listener: TcpListener,
+    journal: Arc<Mutex<FinalityJournal>>,
+    validators: ValidatorSet,
+    max_sessions: Option<usize>,
+) -> Result<(), String> {
+    require_loopback(listener.local_addr().map_err(|e| e.to_string())?)?;
+    validators.ensure_valid().map_err(|e| e.to_string())?;
+    // A stalled inbound connection must not block a valid peer's catch-up.
+    // Bound the total number of active TCP reader threads to prevent a
+    // slow-client resource exhaustion. This remains local DEVNET transport.
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    for (index, connection) in listener.incoming().enumerate() {
+        if max_sessions.is_some_and(|limit| index >= limit) {
+            break;
+        }
+        let mut stream = connection.map_err(|e| e.to_string())?;
+        require_loopback(stream.peer_addr().map_err(|e| e.to_string())?)?;
+        configure(&stream)?;
+        // Join completed workers and free their capacity before admission.
+        let mut active = Vec::new();
+        for worker in workers.drain(..) {
+            if worker.is_finished() {
+                worker
+                    .join()
+                    .map_err(|_| "certified peer worker panicked".to_owned())?;
+            } else {
+                active.push(worker);
+            }
+        }
+        workers = active;
+        if workers.len() == MAX_ACTIVE_SESSIONS {
+            eprintln!("certified P2P session capacity reached; dropping excess peer");
+            continue;
+        }
+        let state = Arc::clone(&journal);
+        let set = validators.clone();
+        workers.push(thread::spawn(move || {
+            if let Err(error) = incoming_live(&mut stream, &state, &set) {
+                eprintln!("live certified peer session rejected: {error}");
+            }
+        }));
+        if max_sessions.is_some_and(|limit| index + 1 >= limit) {
+            break;
+        }
+    }
+    // Deterministic integration tests return only after accepted sessions end.
+    // For unbounded daemon mode, this branch is reached only when the listener
+    // exits due to an error, which should be propagated by the caller.
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| "certified peer worker panicked".to_owned())?;
+    }
+    Ok(())
+}
+
+/// One bounded catch-up batch. Network I/O takes place *outside* the journal
+/// mutex, avoiding circular waiting between two bidirectional sync daemons.
+/// Proofs are verified again under the lock before durable import; if the local
+/// state changed during retrieval the batch is discarded and can be retried.
+pub fn sync_shared(
+    journal: &Arc<Mutex<FinalityJournal>>,
+    validators: &ValidatorSet,
+    address: SocketAddr,
+) -> Result<CertifiedSyncReport, String> {
+    require_loopback(address)?;
+    let (chain_id, genesis_hash, existing_height) = {
+        let state = journal
+            .lock()
+            .map_err(|_| "certified journal lock poisoned")?;
+        validate_identity(&state, validators)?;
+        (
+            state.ledger.chain_id.clone(),
+            state.ledger.genesis_hash.clone(),
+            state.ledger.height(),
+        )
+    };
+    let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT).map_err(|e| e.to_string())?;
+    configure(&stream)?;
+    send(
+        &mut stream,
+        &Frame::Hello {
+            version: VERSION,
+            chain_id: chain_id.clone(),
+            genesis_hash: genesis_hash.clone(),
+            validator_set_hash: validators.hash(),
+        },
+    )?;
+    let peer_height = match receive(&mut stream)? {
+        Frame::Status {
+            version,
+            chain_id: peer_chain,
+            genesis_hash: peer_genesis,
+            validator_set_hash,
+            height,
+        } if version == VERSION
+            && peer_chain == chain_id
+            && peer_genesis == genesis_hash
+            && validator_set_hash == validators.hash() =>
+        {
+            height
+        }
+        Frame::Error { reason } => return Err(format!("certified handshake refused: {reason}")),
+        _ => return Err("invalid certified peer status or protocol version".into()),
+    };
+    let overlap = existing_height.min(peer_height);
+    if overlap > 0 {
+        let remote = request_evidence(&mut stream, overlap)?;
+        let state = journal
+            .lock()
+            .map_err(|_| "certified journal lock poisoned")?;
+        let index = usize::try_from(overlap - 1).map_err(|e| e.to_string())?;
+        if state.ledger.blocks.get(index).map(|b| &b.hash) != Some(&remote.proposal.block.hash) {
+            return Err("certified peer history diverges; fork choice is forbidden".into());
+        }
+    }
+    let limit = peer_height.min(existing_height.saturating_add(MAX_IMPORT));
+    let mut proofs = Vec::new();
+    let mut staged_bytes = 0usize;
+    if let Some(start) = existing_height.checked_add(1) {
+        for height in start..=limit {
+            let evidence = request_evidence(&mut stream, height)?;
+            let bytes = serde_json::to_vec(&evidence)
+                .map_err(|e| e.to_string())?
+                .len();
+            if bytes > MAX_FRAME || staged_bytes.saturating_add(bytes) > MAX_STAGED_BYTES {
+                if proofs.is_empty() {
+                    return Err("single certified evidence exceeds staging capacity".into());
+                }
+                break;
+            }
+            staged_bytes += bytes;
+            proofs.push(evidence);
+        }
+    }
+    let _ = send(&mut stream, &Frame::Done);
+    let mut state = journal
+        .lock()
+        .map_err(|_| "certified journal lock poisoned")?;
+    if state.ledger.height() != existing_height {
+        return Err("local certified journal advanced during peer fetch; retry".into());
+    }
+    let mut imported = 0;
+    for evidence in proofs {
+        state.append(evidence)?;
+        imported += 1;
+    }
+    Ok(CertifiedSyncReport {
+        peer_height,
+        local_height: state.ledger.height(),
+        imported,
+        tip_hash: state.ledger.blocks.last().map(|block| block.hash.clone()),
+    })
 }
 
 fn request_evidence(stream: &mut TcpStream, height: u64) -> Result<FinalityEvidence, String> {
@@ -518,6 +756,99 @@ mod tests {
         let server = thread::spawn(move || serve_sessions(listener, source, server_set, Some(1)));
         assert!(sync_once(&mut target, &set, address).is_err());
         assert_eq!(target.ledger.state_root(), before);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn live_peer_syncs_a_shared_journal_without_deadlock() {
+        let root = Scratch::new();
+        let (genesis, set, keys) = fixture();
+        let mut source =
+            FinalityJournal::open(root.0.join("live-source"), genesis.clone(), set.clone())
+                .unwrap();
+        for height in 1..=2 {
+            let proof = evidence(&root, &source.ledger, &set, &keys, 200 + height);
+            source.append(proof).unwrap();
+        }
+        let source = Arc::new(Mutex::new(source));
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&source);
+        let server_set = set.clone();
+        let server =
+            thread::spawn(move || serve_live_sessions(listener, server_state, server_set, Some(1)));
+        let target = Arc::new(Mutex::new(
+            FinalityJournal::open(root.0.join("live-target"), genesis, set.clone()).unwrap(),
+        ));
+        let report = sync_shared(&target, &set, address).unwrap();
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.local_height, 2);
+        assert_eq!(target.lock().unwrap().ledger.height(), 2);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn shared_sync_rejects_forged_precommit_without_commit() {
+        let root = Scratch::new();
+        let (genesis, set, keys) = fixture();
+        let ledger = Ledger::from_genesis(genesis.clone()).unwrap();
+        let mut forged = evidence(&root, &ledger, &set, &keys, 333);
+        forged.precommits.votes[0].signature = "ab".repeat(64);
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let peer_set = set.clone();
+        let server = thread::spawn(move || -> Result<(), String> {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            configure(&stream)?;
+            if !matches!(receive(&mut stream)?, Frame::Hello { .. }) {
+                return Err("expected hello".into());
+            }
+            send(
+                &mut stream,
+                &Frame::Status {
+                    version: VERSION,
+                    chain_id: peer_set.chain_id.clone(),
+                    genesis_hash: peer_set.genesis_hash.clone(),
+                    validator_set_hash: peer_set.hash(),
+                    height: 1,
+                },
+            )?;
+            if !matches!(receive(&mut stream)?, Frame::GetEvidence { height: 1 }) {
+                return Err("expected height 1".into());
+            }
+            send(&mut stream, &Frame::Evidence { evidence: forged })
+        });
+        let target = Arc::new(Mutex::new(
+            FinalityJournal::open(root.0.join("shared-forgery"), genesis, set.clone()).unwrap(),
+        ));
+        assert!(sync_shared(&target, &set, address).is_err());
+        assert_eq!(target.lock().unwrap().ledger.height(), 0);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slow_client_cannot_block_healthy_certified_peer() {
+        let root = Scratch::new();
+        let (genesis, set, keys) = fixture();
+        let mut source =
+            FinalityJournal::open(root.0.join("parallel-source"), genesis.clone(), set.clone())
+                .unwrap();
+        let proof = evidence(&root, &source.ledger, &set, &keys, 310);
+        source.append(proof).unwrap();
+        let listener = listen();
+        let address = listener.local_addr().unwrap();
+        let server_state = Arc::new(Mutex::new(source));
+        let server_set = set.clone();
+        let server =
+            thread::spawn(move || serve_live_sessions(listener, server_state, server_set, Some(2)));
+        let blocker = TcpStream::connect(address).unwrap();
+        let target = Arc::new(Mutex::new(
+            FinalityJournal::open(root.0.join("parallel-target"), genesis, set.clone()).unwrap(),
+        ));
+        // The healthy peer must synchronize even with a stalled first client.
+        let result = sync_shared(&target, &set, address).unwrap();
+        assert_eq!(result.imported, 1);
+        drop(blocker);
         server.join().unwrap().unwrap();
     }
 }

@@ -599,6 +599,12 @@ pub mod certified_node {
             self.journal.ledger.height()
         }
 
+        /// Read-only snapshot for bounded devnet gossip. The mempool remains
+        /// private, unfinalized and constrained to 128 validated transfers.
+        pub fn pending_transfers(&self) -> &[SignedTransfer] {
+            &self.pending
+        }
+
         /// A pending transaction is validated against the entire pending queue.
         /// This does NOT change the certified ledger or create a finalized block.
         pub fn submit(&mut self, tx: SignedTransfer, timestamp_ms: u64) -> Result<String, String> {

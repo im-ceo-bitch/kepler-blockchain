@@ -1,0 +1,20 @@
+# Public HTTPS entry point for Spider Wallet DEVNET. Caddy automatically
+# obtains a public CA certificate after DNS A/AAAA points to the host.
+# Replace the host; DO NOT expose Rust's ports 28981 / 28982 publicly.
+wallet-devnet.example.com {
+    request_body {
+        max_size 64KB
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        Cache-Control "no-store"
+    }
+    reverse_proxy 127.0.0.1:29080 {
+        transport http {
+            dial_timeout 2s
+            response_header_timeout 5s
+        }
+    }
+}

@@ -638,3 +638,210 @@ fn late_validator_recovers_round_from_authenticated_proposal() {
     l.nodes[lagging] = Some(l.open(lagging));
     assert_eq!(l.nodes[lagging].as_ref().unwrap().round(), 1);
 }
+
+// Block 3 relay regression tests share the existing Block 2 reactor suite so
+// the immutable Block 1 manifest does not require an unsafe baseline rewrite.
+mod block3_tx_relay {
+    //! Block 3 devnet: signed transactions reach the leader's *real* proposal
+    //! queue through local validator gossip. Broadcast is not finality.
+    use ed25519_dalek::SigningKey;
+    use spider_chain::{
+        address,
+        bft_reactor::{Message, Reactor},
+        bft_rounds,
+        bft_runtime::import_signed_batch,
+        consensus::{Validator, ValidatorSet},
+        ledger::{Account, Asset, Genesis, Ledger},
+        tx::Transfer,
+        BASE_TRANSFER_GAS, SPD,
+    };
+    use std::{
+        collections::BTreeMap,
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture() -> (Reactor, SigningKey, String) {
+        let owner = SigningKey::from_bytes(&[62; 32]);
+        let addr = address::from_public_key(&owner.verifying_key().to_bytes());
+        let genesis = Genesis {
+            chain_id: "spider-devnet-1".into(),
+            timestamp_ms: 1,
+            assets: vec![Asset {
+                id: SPD.into(),
+                decimals: 9,
+                initial_supply: 1_000_000,
+            }],
+            accounts: BTreeMap::from([(
+                addr.clone(),
+                Account {
+                    nonce: 0,
+                    balances: BTreeMap::from([(SPD.into(), 1_000_000)]),
+                },
+            )]),
+        };
+        let ledger = Ledger::from_genesis(genesis.clone()).unwrap();
+        let keys: Vec<_> = (1..=4).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let set = ValidatorSet::new(
+            ledger.chain_id,
+            ledger.genesis_hash,
+            keys.iter()
+                .map(|k| Validator {
+                    public_key: hex::encode(k.verifying_key().to_bytes()),
+                    power: 1,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let leader_id = bft_rounds::proposer(&set, 1, 0).unwrap();
+        let leader = keys
+            .iter()
+            .find(|k| hex::encode(k.verifying_key().to_bytes()) == leader_id)
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "spider-block3-relay-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let reactor = Reactor::open(
+            root,
+            genesis,
+            set,
+            SigningKey::from_bytes(&leader.to_bytes()),
+        )
+        .unwrap();
+        (reactor, owner, addr)
+    }
+
+    fn transfer(owner: &SigningKey, addr: &str) -> spider_chain::tx::SignedTransfer {
+        Transfer {
+            chain_id: "spider-devnet-1".into(),
+            sender: addr.into(),
+            recipient: addr.into(),
+            asset_id: SPD.into(),
+            amount: 10,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 20,
+        }
+        .sign(owner)
+    }
+
+    #[test]
+    fn gossip_submitted_tx_is_proposed_by_current_leader_and_never_autofinalized() {
+        let (mut leader, owner, addr) = fixture();
+        let tx = transfer(&owner, &addr);
+        let id = tx.id();
+        assert_eq!(
+            import_signed_batch(&mut leader, vec![tx.clone()], 10).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            import_signed_batch(&mut leader, vec![tx], 10).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(leader.pending_transfers().len(), 1);
+        assert_eq!(leader.height(), 0);
+        let messages = leader.tick(10).unwrap();
+        assert!(messages.iter().any(|m| match m {
+            Message::Proposal(p) => p.proposal.block.transactions.iter().any(|t| t.id() == id),
+            _ => false,
+        }));
+        assert_eq!(leader.height(), 0); // proposer signature != finality certificate
+    }
+
+    #[test]
+    fn relay_rejects_invalid_signature_foreign_chain_and_unbounded_batch() {
+        let (mut leader, owner, addr) = fixture();
+        let tx = transfer(&owner, &addr);
+        let mut forged = tx.clone();
+        forged.signature = "00".repeat(64);
+        let mut foreign = tx.clone();
+        foreign.payload.chain_id = "foreign-devnet".into();
+        // No Ed25519 signing key is sent over the network.
+        assert_eq!(
+            import_signed_batch(&mut leader, vec![forged, foreign], 10).unwrap(),
+            (0, 2)
+        );
+        assert!(leader.pending_transfers().is_empty());
+        assert!(import_signed_batch(&mut leader, vec![], 10).is_err());
+        assert!(import_signed_batch(&mut leader, vec![tx; 9], 10).is_err());
+        assert!(leader.pending_transfers().is_empty());
+    }
+
+    #[test]
+    fn active_validator_read_rpc_never_confuses_pending_with_finalized() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+        let (mut leader, owner, addr) = fixture();
+        let tx = transfer(&owner, &addr);
+        let id = tx.id();
+        assert_eq!(
+            import_signed_batch(&mut leader, vec![tx], 10).unwrap(),
+            (1, 0)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .write_all(
+                    format!("GET /v1/transactions/{id}/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        });
+        let mut served = false;
+        for _ in 0..100 {
+            if spider_chain::certified_rpc::poll_validator_wallet_rpc(&listener, &leader).unwrap()
+                == 1
+            {
+                served = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(served);
+        let text = client.join().unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK"));
+        assert!(text.contains("not_in_certified_history"));
+        assert!(text.contains("\"finalized\":false"));
+        assert_eq!(leader.height(), 0);
+    }
+}
+
+#[test]
+fn wallet_gateway_devnet_contract_python_gate() {
+    // Run the actual signed-transfer gateway security/compatibility tests as
+    // part of cargo test --all-targets in the existing ZIP Installer.
+    let output = std::process::Command::new("python3")
+        .args([
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "gateway/tests",
+            "-p",
+            "test_gateway.py",
+        ])
+        .output()
+        .expect("GitHub runner must provide Python 3 for the wallet gateway tests");
+    assert!(
+        output.status.success(),
+        "wallet gateway contract tests failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

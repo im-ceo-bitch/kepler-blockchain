@@ -142,6 +142,16 @@ impl Reactor {
     pub fn submit(&mut self, tx: SignedTransfer, timestamp: u64) -> Result<String> {
         self.node.submit(tx, timestamp)
     }
+    /// Verified but NOT final transfers, to be relayed to the next proposer.
+    /// Callers must never interpret this queue as certified ledger state.
+    pub fn pending_transfers(&self) -> &[SignedTransfer] {
+        self.node.pending_transfers()
+    }
+    /// Expose only the locally verified journal, never the unconfirmed pool.
+    /// The caller must not take ownership or mutate its certified ledger.
+    pub fn certified_journal(&self) -> &crate::finality_gate::FinalityJournal {
+        &self.node.journal
+    }
     pub fn evidence(&self, height: u64) -> Result<FinalityEvidence> {
         self.node.journal.evidence_at(height)
     }
