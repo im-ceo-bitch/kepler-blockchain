@@ -119,6 +119,24 @@ class GatewayTest(unittest.TestCase):
         forged = json.loads(json.dumps(TRANSFER)); forged['payload']['amount'] = -1
         self.assertEqual(self.call('/v1/transactions', method='POST', data=json.dumps(forged).encode())[0], 400)
         self.assertFalse(self.state.queue.items())
+    def test_tampered_signed_transfer_rejected_before_validator(self):
+        for mutation in ('signature', 'sender', 'amount', 'gas_limit', 'expiry_height'):
+            bad = json.loads(json.dumps(TRANSFER))
+            if mutation == 'signature':
+                bad['signature'] = '00' * 64
+            elif mutation == 'sender':
+                bad['payload']['sender'] = bad['payload']['recipient']
+            elif mutation == 'amount':
+                bad['payload']['amount'] += 1  # signature does not cover changed amount
+            elif mutation == 'gas_limit':
+                bad['payload']['gas_limit'] = 1
+            else:
+                bad['payload']['expiry_height'] = 0
+            code, _ = self.call('/v1/transactions', method='POST', data=json.dumps(bad).encode())
+            self.assertEqual(code, 400, mutation)
+        self.assertEqual(self.mock.received, [])
+        self.assertEqual(self.state.queue.items(), [])
+
     def test_upstream_rejection_removes_provisional_queue(self):
         self.mock.reject=True
         status, _ = self.call('/v1/transactions', method='POST', data=json.dumps(TRANSFER).encode())

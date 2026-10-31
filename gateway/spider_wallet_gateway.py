@@ -23,6 +23,8 @@ import struct
 import threading
 import time
 from urllib.parse import urlsplit
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
 
 MAX_BODY = 64 * 1024
 MAX_ROWS = 256
@@ -34,6 +36,37 @@ BLOCK = re.compile(r"^/v1/blocks/([1-9][0-9]*)$")
 READ_PATHS = frozenset(("/v1/status", "/v1/assets", "/v1/fees"))
 FIELDS = ("chain_id", "sender", "recipient", "asset_id", "amount", "nonce", "gas_limit", "max_fee_per_gas", "expiry_height")
 UINT64_MAX = 2**64 - 1
+BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+BECH32_GENERATORS = (0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
+
+
+def pubkey_address(pk: bytes) -> str:
+    """Rust address.rs: Bech32m(spider, SHA256(ed25519 pubkey)[:20])."""
+    if len(pk) != 32:
+        raise ValueError("invalid Ed25519 public key length")
+    digest = hashlib.sha256(pk).digest()[:20]
+    acc, bits = 0, 0
+    symbols = []
+    for byte in digest:
+        acc = ((acc << 8) | byte) & 0xFFFF
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            symbols.append((acc >> bits) & 31)
+    if bits:
+        symbols.append((acc << (5 - bits)) & 31)
+    hrp = "spider"
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    chk = 1
+    for value in expanded + symbols + [0] * 6:
+        high = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for n, generator in enumerate(BECH32_GENERATORS):
+            if (high >> n) & 1:
+                chk ^= generator
+    chk ^= 0x2BC830A3
+    checksum = [(chk >> (5 * (5 - n))) & 31 for n in range(6)]
+    return hrp + "1" + "".join(BECH32_ALPHABET[v] for v in symbols + checksum)
 
 
 def encode_field(value: str) -> bytes:
@@ -60,8 +93,8 @@ def transaction_id(payload: dict) -> str:
     for key in FIELDS[4:]:
         if type(tx[key]) is not int or not 0 <= tx[key] <= UINT64_MAX:
             raise ValueError("invalid atomic unsigned integer")
-    if tx["amount"] == 0 or tx["gas_limit"] == 0:
-        raise ValueError("zero transfer/gas forbidden")
+    if tx["amount"] == 0 or tx["gas_limit"] < 21_000 or tx["max_fee_per_gas"] == 0 or tx["expiry_height"] == 0:
+        raise ValueError("invalid transfer amount/gas/expiry")
     pk, sig = payload["public_key"], payload["signature"]
     if not isinstance(pk, str) or not isinstance(sig, str):
         raise ValueError("invalid signature fields")
@@ -72,6 +105,13 @@ def transaction_id(payload: dict) -> str:
         signing += encode_field(tx[key])
     for key in FIELDS[4:]:
         signing += struct.pack(">Q", tx[key])
+    public = bytes.fromhex(pk)
+    if pubkey_address(public) != tx["sender"]:
+        raise ValueError("signed transfer sender does not match public key")
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(bytes.fromhex(sig), signing)
+    except (ValueError, InvalidSignature) as error:
+        raise ValueError("invalid Ed25519 transfer signature") from error
     preimage = b"SPIDER/TXID/V1\0" + struct.pack(">I", len(signing)) + signing
     preimage += encode_field(pk) + encode_field(sig)
     return hashlib.sha256(preimage).hexdigest()
@@ -196,6 +236,13 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def check(self, method):
+        # Reject ambiguous duplicate authentication/framing headers before
+        # proxying. Never let downstream and upstream interpret them differently.
+        if (len(self.headers.get_all("Authorization", [])) > 1
+                or len(self.headers.get_all("Host", [])) > 1
+                or self.headers.get("Transfer-Encoding") is not None):
+            self.reply(400, {"error": "ambiguous HTTP headers"})
+            return False
         supplied = self.headers.get("Authorization", "")
         if not hmac.compare_digest(supplied, "Bearer " + self.state.token):
             self.reply(401, {"error": "unauthorized"})
@@ -255,6 +302,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self.reply(405, {"error": "unsupported method"})
+
+    do_DELETE = do_PUT
+    do_PATCH = do_PUT
 
 
 class Server(ThreadingHTTPServer):

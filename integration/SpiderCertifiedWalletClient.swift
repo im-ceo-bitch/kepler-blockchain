@@ -79,6 +79,16 @@ struct SpiderCertifiedWalletClient {
         guard devnetBearerToken.count == 64, devnetBearerToken.utf8.allSatisfy({ byte in
             (48...57).contains(byte) || (97...102).contains(byte)
         }) else { throw SpiderCertifiedClientError.insecureEndpoint }
+        // One trusted HTTPS origin, not two hosts that could receive the same bearer secret.
+        // Subpaths are intentionally forbidden to avoid ambiguous URL resolution.
+        guard readBaseURL.host == submitBaseURL.host,
+              readBaseURL.port == submitBaseURL.port,
+              (readBaseURL.path.isEmpty || readBaseURL.path == "/") else {
+            throw SpiderCertifiedClientError.insecureEndpoint
+        }
+        guard (submitBaseURL.path.isEmpty || submitBaseURL.path == "/") else {
+            throw SpiderCertifiedClientError.insecureEndpoint
+        }
         self.devnetBearerToken = devnetBearerToken
         self.readBaseURL = readBaseURL
         self.submitBaseURL = submitBaseURL

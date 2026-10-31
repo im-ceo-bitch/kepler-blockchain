@@ -834,7 +834,7 @@ fn wallet_gateway_devnet_contract_python_gate() {
             "-s",
             "gateway/tests",
             "-p",
-            "test_gateway.py",
+            "test_*.py",
         ])
         .output()
         .expect("GitHub runner must provide Python 3 for the wallet gateway tests");

@@ -1,0 +1,147 @@
+"""True TLS 1.3 transport tests with disposable test-only X.509 identities."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1] / 'spider_mtls_relay.py'
+spec = importlib.util.spec_from_file_location('spider_mtls_relay', SOURCE)
+relay_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(relay_module)
+
+
+def run_openssl(*args):
+    subprocess.run(['openssl', *map(str, args)], check=True, capture_output=True)
+
+
+def create_identity(root, name, ca=False):
+    cert = root / f'{name}.pem'
+    key = root / f'{name}.key'
+    if ca:
+        run_openssl('req', '-x509', '-newkey', 'ed25519', '-nodes', '-keyout', key,
+                    '-out', cert, '-days', 1, '-subj', '/CN=Spider Test CA')
+    else:
+        csr = root / f'{name}.csr'
+        run_openssl('req', '-new', '-newkey', 'ed25519', '-nodes', '-keyout', key,
+                    '-out', csr, '-subj', f'/CN={name}')
+        ext = root / f'{name}.ext'
+        ext.write_text('subjectAltName=DNS:node-b.test\nextendedKeyUsage=serverAuth,clientAuth\n')
+        run_openssl('x509', '-req', '-in', csr, '-CA', root/'ca.pem', '-CAkey', root/'ca.key',
+                    '-CAcreateserial', '-out', cert, '-days', 1, '-extfile', ext)
+    return cert, key
+
+
+def cert_pin(cert):
+    pem = cert.read_text()
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest()
+
+
+def listener():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(8)
+    return sock
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'OpenSSL required for TLS 1.3 integration gate')
+class MTLSRelayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        create_identity(cls.root, 'ca', ca=True)
+        cls.server_cert, cls.server_key = create_identity(cls.root, 'server')
+        cls.client_cert, cls.client_key = create_identity(cls.root, 'client')
+        cls.other_cert, cls.other_key = create_identity(cls.root, 'other')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def launch(self, endpoint_sock, server, forward, cert, key, allowed):
+        ctx = relay_module.ssl_context(server=server, ca=str(self.root/'ca.pem'),
+                                       cert=str(cert), key=str(key))
+        instance = relay_module.Relay(endpoint_sock, ctx, server=server, forward=forward,
+                                      server_name='' if server else 'node-b.test',
+                                      allow_pins=frozenset(allowed))
+        worker = threading.Thread(target=instance.serve, daemon=True)
+        worker.start()
+        self.addCleanup(instance.stop)
+        self.addCleanup(worker.join, 1)
+        return endpoint_sock.getsockname()
+
+    def test_real_encrypted_peer_bridge_forwards_single_consensus_frame(self):
+        target = listener()
+        target.settimeout(2)
+        self.addCleanup(target.close)
+        received = []
+        def capture():
+            try:
+                connection, _ = target.accept()
+                with connection:
+                    connection.settimeout(3)
+                    head = relay_module.read_exact(connection, 4)
+                    n = struct.unpack('>I', head)[0]
+                    received.append(relay_module.read_exact(connection, n))
+            except OSError:
+                return
+        thread = threading.Thread(target=capture, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 1)
+        remote = listener()
+        remote_host = self.launch(remote, True, target.getsockname(),
+                                  self.server_cert, self.server_key, {cert_pin(self.client_cert)})
+        local = listener()
+        local_host = self.launch(local, False, remote_host,
+                                 self.client_cert, self.client_key, {cert_pin(self.server_cert)})
+        payload = b'["signed-bft-test-frame"]'
+        with socket.create_connection(local_host, timeout=2) as sock:
+            sock.sendall(struct.pack('>I', len(payload)) + payload)
+        thread.join(3)
+        self.assertEqual(received, [payload])
+
+    def test_unapproved_client_certificate_denied_after_ca_verification(self):
+        target = listener()
+        target.settimeout(0.7)
+        self.addCleanup(target.close)
+        remote = listener()
+        remote_host = self.launch(remote, True, target.getsockname(),
+                                  self.server_cert, self.server_key, {cert_pin(self.client_cert)})
+        ctx = relay_module.ssl_context(server=False, ca=str(self.root/'ca.pem'),
+                                       cert=str(self.other_cert), key=str(self.other_key))
+        with socket.create_connection(remote_host, timeout=2) as raw:
+            with ctx.wrap_socket(raw, server_hostname='node-b.test') as tls:
+                tls.sendall(struct.pack('>I', 3) + b'BAD')
+        with self.assertRaises(socket.timeout):
+            target.accept()
+
+    def test_malformed_frame_and_nonloopback_plaintext_rejected(self):
+        with self.assertRaises(ValueError):
+            relay_module.endpoint('0.0.0.0:8000', loopback_only=True)
+        with self.assertRaises(ValueError):
+            relay_module.pin('ab' * 31)
+        invalid_listener = listener()
+        try:
+            with self.assertRaises(ValueError):
+                relay_module.Relay(invalid_listener, object(), server=True,
+                                   forward=('0.0.0.0', 10000),
+                                   allow_pins=frozenset({b'a'*32}))
+        finally:
+            invalid_listener.close()
+        for body in (struct.pack('>I', 0), struct.pack('>I', relay_module.MAX_FRAME + 1)):
+            a,b = socket.socketpair()
+            with a,b:
+                a.sendall(body)
+                with self.assertRaises(ValueError):
+                    relay_module.forward_one_frame(b, b)
+
+if __name__ == '__main__':
+    unittest.main()
