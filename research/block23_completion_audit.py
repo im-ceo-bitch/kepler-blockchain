@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -35,16 +36,18 @@ def audit() -> dict:
         'quorum_model': run_check('tools/bft_quorum_model.py'),
         'phase2_model': run_check('tools/bft_phase2_model_v052.py'),
         'independent_python_processes': run_check('research/block2_autonomous_lab.py', '--selftest'),
+        'round_change_model': run_check('research/phase2_round_change_model.py'),
+        'p2p_fail_closed': run_check('research/check_p2p_fail_closed.py'),
     }
     blockers = {
         'all_native_validator_state_machine':
-            'automatic multi-height commit, NIL pacemaker and higher-round-lock tests not established',
+            'localhost signed-timeout pacemaker and durable QC replay implemented; competing values, unlock proof transfer, heterogeneous multi-round finality unproven',
         'formal_safety_proof':
             'no independent checked formal specification showing conflicting commits impossible',
         'cross_host_authenticated_transport':
             'current P2P and Phase-2 research binaries are localhost-only',
         'verified_state_sync':
-            'existing P2P path allows consensus-free local block production',
+            'P2P Submit is disabled, but certified evidence import is not integrated into the public node sync path',
         'peer_lifecycle_and_dos':
             'no audited production peer authentication, scoring, resource quotas or discovery',
         'fault_injected_testnet':
@@ -52,7 +55,9 @@ def audit() -> dict:
         'independent_audit':
             'consensus and node integration not independently security-audited',
     }
-    assert 'produce_block()' in code, 'unexpected code shape: update audit assertions'
+    assert 'Message::Submit { transaction: _ } =>' in code
+    assert 'node.produce_block()' not in code, 'unsafe unsigned P2P block production'
+    assert 'PACEMAKER_TIMEOUT' in peer and 'TimeoutQc' in peer
     assert 'is_loopback' in code and '127.0.0.1' in peer
     assert 'NOT FINALITY' in research.upper() or 'NOT_FINAL' in research
     assert 'Phase2Quorum' in phase
@@ -60,7 +65,7 @@ def audit() -> dict:
         'project': 'Spider Chain', 'scope': 'blocks_02_and_03',
         'assessment': 'NOT_COMPLETE',
         'model_checks': checks,
-        'rust_compilation_here': 'NOT_EXECUTED (rustc/cargo unavailable)',
+        'rust_compilation_here': 'NOT_EXECUTED (rustc/cargo unavailable)' if not shutil.which('cargo') else 'AVAILABLE: execute cargo checks separately',
         'open_gates': blockers,
         'note': 'The existence of a Rust executable or green cargo test is not proof of Byzantine finality.',
     }

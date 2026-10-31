@@ -183,15 +183,13 @@ pub fn serve_sessions(
 ) -> Result<(), String> {
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     check_loopback(address)?;
-    let mut accepted = 0usize;
-    for connection in listener.incoming() {
+    for (accepted, connection) in listener.incoming().enumerate() {
         let mut stream = connection.map_err(|e| e.to_string())?;
         configure(&stream)?;
         if let Err(error) = incoming(&mut stream, &node) {
             eprintln!("Spider P2P rejected connection: {error}");
         }
-        accepted += 1;
-        if max_sessions.is_some_and(|limit| accepted >= limit) {
+        if max_sessions.is_some_and(|limit| accepted + 1 >= limit) {
             return Ok(());
         }
     }

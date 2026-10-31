@@ -75,3 +75,10 @@ See [v0.4.4 release notes](docs/V044_RELEASE_NOTES.md). The GitHub CI build has 
 ## v0.4.5 Research verification gate
 
 Four **separate** loopback SpiderBFT research receiver processes and a bounded exhaustive weighted quorum prerequisite check are added to existing Rust CI tests. These checks are not proof of live BFT safety or finality. See [v0.4.5 gate](docs/V045_PROCESS_AND_SAFETY_GATE.md).
+
+## Cumulative Block 2 reactor (31 October 2026)
+
+A durable multi-value reactor and `spider-node validator` private runner are now
+implemented. See [acceptance and remaining limits](docs/BLOCK_02_REACTOR_ACCEPTANCE.md)
+and [executed checks](docs/BLOCK_02_VERIFICATION.txt). This bounded candidate is
+not a completed unbounded protocol or a production release.

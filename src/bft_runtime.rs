@@ -1,0 +1,224 @@
+//! Private loopback validator runner for the bounded Block 2 reactor.
+//! Configuration supplies genesis, static membership, key and independent store.
+use crate::{
+    bft_reactor::{Message, Reactor},
+    consensus::ValidatorSet,
+    ledger::Genesis,
+};
+use ed25519_dalek::SigningKey;
+use serde::Deserialize;
+use std::{
+    error::Error,
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    genesis: Genesis,
+    validators: ValidatorSet,
+    key_hex: String,
+    directory: PathBuf,
+    listen: SocketAddr,
+    peers: Vec<SocketAddr>,
+    target_height: u64,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "default_duration")]
+    duration_ms: u64,
+}
+fn default_timeout() -> u64 {
+    4000
+}
+fn default_duration() -> u64 {
+    30000
+}
+const FRAME: usize = 4 * 1024 * 1024;
+fn receive(mut stream: TcpStream) -> Result<Vec<Message>, Box<dyn Error>> {
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let mut header = [0; 4];
+    stream.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > FRAME {
+        return Err("invalid frame length".into());
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn send(addr: SocketAddr, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    if bytes.is_empty() || bytes.len() > FRAME {
+        return Err("invalid outbound frame".into());
+    }
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(100))?;
+    s.set_write_timeout(Some(Duration::from_millis(500)))?;
+    s.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    s.write_all(bytes)?;
+    Ok(())
+}
+pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() > FRAME {
+        return Err("configuration too large".into());
+    }
+    let c: Config = serde_json::from_slice(&bytes)?;
+    if !c.listen.ip().is_loopback()
+        || c.peers.iter().any(|a| !a.ip().is_loopback())
+        || c.peers.len() > 16
+        || c.timeout_ms < 200
+        || c.duration_ms > 300000
+    {
+        return Err("private lab requires loopback peers and bounded timers".into());
+    }
+    let key: [u8; 32] = hex::decode(&c.key_hex)?
+        .try_into()
+        .map_err(|_| "key must be 32 bytes")?;
+    eprintln!("VALIDATOR startup: opening persisted reactor state");
+    let mut reactor = Reactor::open(
+        c.directory,
+        c.genesis,
+        c.validators,
+        SigningKey::from_bytes(&key),
+    )?;
+    let listener = TcpListener::bind(c.listen)?;
+    listener.set_nonblocking(true)?;
+    eprintln!(
+        "VALIDATOR listening on {} with {} peers at height={} round={}",
+        c.listen,
+        c.peers.len(),
+        reactor.height(),
+        reactor.round()
+    );
+    let start = Instant::now();
+    let mut round_start = Instant::now();
+    let mut slot = (reactor.height(), reactor.round());
+    let mut finished = None;
+    let mut accepted = 0u64;
+    let mut malformed_frames = 0u64;
+    let mut last_frame_error = String::new();
+    let mut last_gossip = Instant::now();
+    let mut last_gossip_slot = (u64::MAX, u32::MAX);
+    let mut rejected = 0u64;
+    let mut transport_failures = 0u64;
+    let mut last_rejection = String::new();
+    let mut last_report = Instant::now();
+    while start.elapsed() < Duration::from_millis(c.duration_ms) {
+        // Never allow a burst of TCP reads to monopolize the consensus loop.
+        // 128 sockets * 500 ms used to risk a 64-second stall before the next
+        // local timeout or outgoing quorum message. The bounded queue is drained
+        // on subsequent turns; no inbound consensus frame is bypassed.
+        for _ in 0..8 {
+            match listener.accept() {
+                Ok((s, _)) => match receive(s) {
+                    Ok(messages) => {
+                        for message in messages {
+                            match reactor.receive(message) {
+                                Ok(()) => accepted += 1,
+                                Err(reason) => {
+                                    rejected += 1;
+                                    last_rejection = reason;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        malformed_frames += 1;
+                        last_frame_error = error.to_string();
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let next = (reactor.height(), reactor.round());
+        if slot != next {
+            slot = next;
+            round_start = Instant::now();
+        }
+        // Increasing timeout gives a partially synchronous private network time to converge.
+        if round_start.elapsed()
+            >= Duration::from_millis(c.timeout_ms * (u64::from(reactor.round()) + 1))
+        {
+            reactor.timeout()?;
+            round_start = Instant::now();
+        }
+        let timestamp = 1_800_000_000_000 + reactor.height() * 1000 + u64::from(reactor.round());
+        let messages = reactor.tick(timestamp)?;
+        // Broadcast a complete authenticated snapshot periodically or as soon
+        // as the active height/round changes. Flooding the same full vote set
+        // every 100 ms stalls slow readers and obscures timeout certificates.
+        // Since every packet is replayed, transport loss cannot permanently
+        // remove a signed certificate from the private laboratory network.
+        let gossip_slot = (reactor.height(), reactor.round());
+        if gossip_slot != last_gossip_slot || last_gossip.elapsed() >= Duration::from_millis(350) {
+            // Batch immutable signed messages to bound outgoing connections.
+            // A bounded batch also prevents the receiver from having to parse
+            // a giant frame before advancing its local round timer.
+            let mut frames = Vec::new();
+            for batch in messages.chunks(16) {
+                let bytes = serde_json::to_vec(batch)?;
+                if bytes.len() > FRAME {
+                    return Err("consensus batch exceeds frame limit".into());
+                }
+                frames.push(bytes);
+            }
+            for addr in &c.peers {
+                for frame in &frames {
+                    if send(*addr, frame).is_err() {
+                        transport_failures += 1;
+                    }
+                }
+            }
+            last_gossip = Instant::now();
+            last_gossip_slot = gossip_slot;
+        }
+        if reactor.height() >= c.target_height {
+            let first = *finished.get_or_insert_with(Instant::now);
+            // Continue serving finalized evidence to slower validators.
+            // A node exiting immediately after its own commit can prevent a
+            // healthy peer from ever seeing the quorum it needs.
+            if first.elapsed() > Duration::from_millis(8000) {
+                println!(
+                    "CERTIFIED height={} root={}",
+                    reactor.height(),
+                    reactor.state_root()
+                );
+                return Ok(());
+            }
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            println!(
+                "REACTOR height={} round={} target={} accepted={} rejected={} frame_errors={} send_errors={} last_rejection={:?} last_frame_error={:?}",
+                reactor.height(), reactor.round(), c.target_height,
+                accepted, rejected, malformed_frames, transport_failures,
+                last_rejection, last_frame_error
+            );
+            last_report = Instant::now();
+        }
+        // A 30ms full-state replay saturated the loopback receiver with old
+        // votes during partition recovery. Replay at a bounded interval;
+        // urgent commit/round certificates are prioritized by Reactor::outbox.
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Reaching the target immediately before the bounded deadline is success,
+    // even if the optional post-finality dissemination grace is truncated.
+    if reactor.height() >= c.target_height {
+        println!(
+            "CERTIFIED height={} root={}",
+            reactor.height(),
+            reactor.state_root()
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "bounded validator run expired: reached height={} round={}, target height={}, peers={}, accepted={}, rejected={}, frame_errors={}, send_errors={}, last_rejection={:?}, last_frame_error={:?}",
+        reactor.height(), reactor.round(), c.target_height, c.peers.len(),
+        accepted, rejected, malformed_frames, transport_failures,
+        last_rejection, last_frame_error
+    )
+    .into())
+}

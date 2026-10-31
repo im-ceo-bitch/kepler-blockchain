@@ -1,0 +1,16 @@
+SPIDER CHAIN BLOCK 2 — CI LIVENESS CANDIDATE — 2026-10-31
+Input: spider-update.zip + logs_111617588912.zip
+The latest CI validated and extracted the ZIP. The failure was Rust
+integration test independent_process_partition_restart_and_leader_failure:
+validator 1 reached height=0 round=1 rather than target height=2.
+
+This new candidate adds authenticated round catch-up, prioritized finality
+messages, replay/backpressure improvements, peer diagnostics and a regression
+test. It does NOT weaken/disable the existing independent-process test.
+
+Local checks: ZIP safety, Block 1 integrity, Python quorum/round model checks.
+Rust build/tests/Clippy: NOT AVAILABLE to this assistant session; must run CI.
+
+A past docs/BLOCK_02_RUST_TESTS.log is historical and is NOT proof of the
+current candidate's Rust build or production Byzantine-safety.
+Block 2 acceptance remains OPEN until GitHub Actions succeeds repeatedly.

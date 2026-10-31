@@ -19,9 +19,14 @@ EXPECTED_VERSION = '0.5.2'
 # Explicitly evolving Block 2 modules: verified by Cargo tests after rustfmt,
 # never by a stale pre-rustfmt SHA256. Original Block 1 files remain frozen.
 BLOCK2_OWNED = frozenset({
+    # Active consensus reactor, local harness and regression suite are Block 2
+    # code. Cargo tests and Clippy, not frozen Block 1 source hashes, gate them.
+    'src/bft_reactor.rs', 'src/bft_runtime.rs', 'tests/bft_reactor.rs',
     'src/lib.rs', 'src/p2p.rs', 'src/finality_gate.rs',
+    'src/bft_safe_signer.rs', 'tests/bft_safe_signer.rs',
     'tests/p2p_v03.rs', 'tests/finality_gate_block2.rs',
     'tests/bft_native_certified_process.rs',
+    'tests/bft_native_multiheight_process.rs',
 })
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 

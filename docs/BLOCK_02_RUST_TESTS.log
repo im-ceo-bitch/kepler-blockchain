@@ -1,0 +1,372 @@
+   Compiling spider-chain v0.5.2 (/workspace/scratch/7634acbacb57/build-work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.18s
+     Running unittests src/lib.rs (target/debug/deps/spider_chain-20cce25914a0f6b5)
+
+running 6 tests
+test bft_wire::tests::rejects_non_localhost ... ok
+test p2p::tests::protects_against_non_loopback_addresses ... ok
+test bft_wire::tests::length_limit_rejected_before_allocating_payload ... ok
+test rpc::tests::response_has_correct_length ... ok
+test rpc::tests::request_parsing_rejects_invalid_header_and_bodies ... ok
+test p2p::tests::rejects_oversized_frame_before_reading_payload ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/spider-bft-evidence.rs (target/debug/deps/spider_bft_evidence-e80807e821531ff5)
+
+running 7 tests
+test tests::oversized_frame_is_rejected_before_allocation ... ok
+test tests::invalid_network_json_is_explicitly_rejected ... ok
+test tests::valid_research_certificate_is_not_a_commit ... ok
+test tests::loopback_network_accepts_signed_evidence_without_committing ... ok
+test tests::conflicting_evidence_and_wrong_round_are_rejected ... ok
+test tests::altered_signature_and_genesis_are_rejected ... ok
+test tests::insufficient_prevotes_and_precommits_fail_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running unittests src/bin/spider-bft-lab.rs (target/debug/deps/spider_bft_lab-26a8285e7a59f404)
+
+running 7 tests
+test tests::duplicated_validator_is_rejected ... ok
+test tests::guard_refuses_conflicting_signed_prevote_after_reopen ... ok
+test tests::altered_proposal_does_not_pass_independent_execution ... ok
+test tests::absent_proposer_can_advance_with_three_signed_timeouts ... ok
+test tests::two_validators_never_reach_a_quorum ... ok
+test tests::full_quorum_has_no_ledger_side_effect ... ok
+test tests::same_signatures_replay_consistently_across_guard_reopen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+     Running unittests src/bin/spider-bft-phase2-peer.rs (target/debug/deps/spider_bft_phase2_peer-6c73c3ea347933b6)
+
+running 17 tests
+test tests::oversized_frame_rejected_before_payload_allocation ... ok
+test tests::corrupt_prior_timeout_reservation_blocks_process_restart ... ok
+test tests::restart_after_nil_prevote_never_replaces_it_with_a_late_proposal ... ok
+test tests::restart_restores_signed_timeout_and_broadcasts_it_immediately ... ok
+test tests::signed_vote_replay_and_mutation_are_rejected ... ok
+test tests::corrupt_persisted_round_change_fails_closed_on_peer_restart ... ok
+test tests::damaged_historic_timeout_after_view_change_blocks_restart ... ok
+test tests::symlinked_timeout_reservation_blocks_process_restart ... ok
+test tests::retransmitted_timeouts_from_certified_round_are_idempotent ... ok
+test tests::timeout_quorum_does_not_unlock_a_durable_precommit_lock ... ok
+test tests::two_of_four_and_forged_votes_cannot_trigger_precommit ... ok
+test tests::timeout_qc_from_three_of_four_advances_round_without_committing ... ok
+test tests::quorum_of_three_with_nominated_leader_commits_without_fourth ... ok
+test tests::independently_verified_evidence_advances_lagging_validator ... ok
+test tests::authentic_votes_reach_quorum_and_certify_exactly_one_height ... ok
+test tests::signed_round_change_survives_process_restart_and_can_finalize ... ok
+test tests::three_sequential_heights_recover_with_identical_certified_history ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.76s
+
+     Running unittests src/bin/spider-certified-node.rs (target/debug/deps/spider_certified_node-35a43c567c3122bd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/spider_node-8c64161ce73599fa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/spider-validator.rs (target/debug/deps/spider_validator-645b7ebb7fdd0877)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/bft_full_round_process_v050.rs (target/debug/deps/bft_full_round_process_v050-403167070cd99afd)
+
+running 1 test
+PASS: four independent receiving processes validate proposal + 3 prevotes + 3 precommits
+PASS: actual signed prevote certificate required to authorize each precommit
+PASS: durable journal reopens in closed CandidateCertified phase
+PASS: 2-of-4 prevotes cannot authorize precommit
+PASS: 2-of-4 receiver remains in CollectPrevotes
+PASS: process restart after prevote QC does not erase prior signatures
+PASS: duplicate signatures cannot inflate a precommit quorum
+PASS: invalid signed evidence rejected on restart
+RESULT: authenticated research phases and recovery only; NO LEDGER FINALITY
+test four_processes_complete_three_phase_signed_research_round_and_recover ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.32s
+
+     Running tests/bft_liveness_gate_v051.rs (target/debug/deps/bft_liveness_gate_v051-4335294b3d134f7d)
+
+running 1 test
+PASS weighted_quorum_intersections: 22512
+PASS fault_boundaries: 13
+PASS height_lock_deadlock_witnesses: 256
+PASS unlocked_prevote_recovery_cases: 63
+PASS timeout_not_unlock_cases: 128
+CONFIRMED DESIGN BLOCKER: current first-prevote height locks prevent liveness after 2/2 split.
+SCOPE: offline abstract model only. Does not prove SpiderBFT safety or compile Rust.
+test spider_bft_liveness_and_quorum_design_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/bft_native_certified_process.rs (target/debug/deps/bft_native_certified_process-9d85021b3684dbd2)
+
+running 1 test
+PASS: 4 Rust processes independently commit one evidenced block; 2/4 cannot, 17.2s
+SCOPE: one localhost research height with public keys; not production consensus
+test four_independent_rust_peers_certify_one_height_but_two_cannot ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.22s
+
+     Running tests/bft_native_multiheight_process.rs (target/debug/deps/bft_native_multiheight_process-a2c545e6a4610aea)
+
+running 1 test
+PASS native 4-process 3+1 heights, crash replay, no quorum, offline leader view-change
+SCOPE localhost fixed-candidate research (round 0 and 1): production consensus NOT proven
+test four_rust_processes_certify_multiple_heights_and_replay ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.49s
+
+     Running tests/bft_phase2_model_gate_v052.rs (target/debug/deps/bft_phase2_model_gate_v052-4c7b453c0ce6c5f4)
+
+running 1 test
+PASS honest_single_ballot_nil_and_block_quorums: 81
+PASS weighted_quorum_intersections: 57513
+PASS split_prevote_recovery: 63
+PASS timeout_threshold: 5
+PASS valid_round_unlock_boundaries: 200
+SCOPE: bounded design model, NOT production finality or a complete BFT proof.
+test phase2_bounded_model_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/bft_phase2_v052.rs (target/debug/deps/bft_phase2_v052-9dd96095d15558ac)
+
+running 11 tests
+test corrupt_signing_journal_fails_closed ... ok
+test invalid_signature_is_rejected ... ok
+test changing_network_or_height_invalidates_a_signed_vote ... ok
+test duplicate_signer_cannot_count_twice ... ok
+test signing_journal_rejects_equivocation_across_restarts ... ok
+test precommit_requires_matching_quorum_and_is_verifiable ... ok
+test nil_votes_are_domain_separated_and_signed ... ok
+test no_round_change_without_valid_timeout_certificate ... ok
+test two_of_four_never_form_a_quorum ... ok
+test nil_prevotes_do_not_create_permanent_block_lock ... ok
+test conflicting_lock_requires_higher_round_validated_prevote_qc ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/bft_process_smoke_v045.rs (target/debug/deps/bft_process_smoke_v045-8bed0b6b06b76930)
+
+running 2 tests
+OK: 256 weighted configurations, 1104 fault sets, 41904 honest vote assignments
+BOUNDARY: explicit conflicting-certificate witness when two of four signers are Byzantine
+LIMITATION: necessary quorum/height-lock precondition only; NOT a proof of SpiderBFT safety
+test exhaustive_weighted_quorum_safety_model_is_consistent ... ok
+receiver-1: Recorded 3 votes and 0 timeouts; 3-of-4 prevote QC: true; NO finality
+receiver-2: Recorded 3 votes and 0 timeouts; 3-of-4 prevote QC: true; NO finality
+receiver-3: Recorded 3 votes and 0 timeouts; 3-of-4 prevote QC: true; NO finality
+receiver-4: Recorded 3 votes and 0 timeouts; 3-of-4 prevote QC: true; NO finality
+receiver-5: Recorded 2 votes and 0 timeouts; 3-of-4 prevote QC: false; NO finality
+receiver-6: Recorded 1 votes and 0 timeouts; 3-of-4 prevote QC: false; NO finality
+PASS: four independent research receivers + two negative quorum/replay scenarios; block finality NOT tested
+test four_independent_receivers_collect_the_same_research_quorum ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+     Running tests/bft_quorum_invariants_v044.rs (target/debug/deps/bft_quorum_invariants_v044-0fe47a5d4d5218cb)
+
+running 2 tests
+test strict_quorum_excludes_two_of_four_even_if_two_more_are_offline ... ok
+test every_two_strict_three_of_four_quorums_intersect_in_at_least_two_signers ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/bft_reactor.rs (target/debug/deps/bft_reactor-6774bf35e104a225)
+
+running 10 tests
+test corrupt_snapshot_fails_closed ... ok
+round=0 reachable=17 transitions=64
+round=1 reachable=123 transitions=656
+round=2 reachable=543 transitions=4480
+round=3 reachable=1789 transitions=21024
+PASS bounded two-value safety, including hidden QCs and one equivocating signer
+SCOPE finite round-indexed abstraction, not unbounded asynchronous verification
+test bounded_two_value_model_gate ... ok
+test delayed_precommit_certificate_finalizes_previous_round ... ok
+test submitted_transfer_executes_only_after_consensus_and_survives_restart ... ok
+test offline_leader_changes_round_and_new_candidate_commits ... ok
+test valid_round_qc_carries_locked_value_to_new_leader_after_restart ... ok
+test two_two_partition_cannot_finalize_and_heals ... ok
+test independent_process_partition_restart_and_leader_failure ... ok
+test competing_round_proposals_without_qc_recover_after_crash ... ok
+test multiheight_reactor_restarts_and_replays_certified_ledger ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.44s
+
+     Running tests/bft_roundbook_v044.rs (target/debug/deps/bft_roundbook_v044-3c5488926e199c0e)
+
+running 8 tests
+test stale_lock_fails_closed_until_an_operator_investigates ... ok
+test concurrent_round_books_are_rejected_and_lock_clears_on_clean_close ... ok
+test cannot_reopen_with_a_different_validator_set_or_ledger ... ok
+test deleting_the_latest_round_cannot_silently_roll_back_history ... ok
+test damaged_or_missing_journal_history_is_not_silently_rebuilt ... ok
+test round_change_requires_quorum_and_restarts_without_letting_blocks_commit ... ok
+test loopback_proposal_and_votes_are_journaled_then_replayed_on_restart ... ok
+test prevote_quorum_pins_candidate_across_timeout_rounds_and_recovery ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+     Running tests/bft_rounds_v041.rs (target/debug/deps/bft_rounds_v041-f856e6ef85f0178d)
+
+running 9 tests
+test timeout_signing_recovers_and_corrupted_disk_state_fails_closed ... ok
+test two_offline_validators_cannot_certify_a_block_or_advance_round ... ok
+test weighted_timeout_quorum_uses_power_not_number_of_validators ... ok
+test forged_or_duplicate_timeout_votes_cannot_change_round ... ok
+test one_unavailable_validator_still_has_weighted_quorum ... ok
+test lost_prevotes_and_lost_precommits_do_not_create_false_certificates ... ok
+test four_validator_round_can_generate_verified_offline_certificates ... ok
+test absent_first_proposer_requires_signed_timeout_certificate_to_advance_round ... ok
+test previously_signed_block_cannot_be_changed_on_view_change ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+     Running tests/bft_safe_signer.rs (target/debug/deps/bft_safe_signer-5a52ef7297c5d133)
+
+running 18 tests
+test advanced_block2_view_change::every_three_of_four_weighted_quorums_overlap_in_two_validators ... ok
+test mismatched_validator_identity_is_rejected_after_restart ... ok
+test advanced_block2_view_change::equivocation_by_single_leader_is_detected_even_with_genuine_signatures ... ok
+test prior_vote_reservations_are_checked_before_new_signing_authority ... ok
+test restarted_signer_replays_prior_nil_vote_instead_of_equivocating ... ok
+test later_prevote_prevents_backdated_new_precommit_even_with_valid_quorum ... ok
+test advanced_block2_view_change::leader_change_requires_authenticated_previous_round_and_new_candidate ... ok
+test second_signing_process_is_rejected_while_owner_exists ... ok
+test signing_watermark_survives_restart_without_preventing_exact_replay ... ok
+test corrupt_saved_lock_fails_closed_on_open ... ok
+test tampered_overflowing_vote_filename_blocks_reopening ... ok
+test symlinked_old_vote_reservation_is_refused_even_if_target_is_intact ... ok
+test advanced_block2_view_change::valid_round_proof_must_match_proposed_block_and_be_strictly_earlier ... ok
+test same_round_precommit_recovery_accepts_another_valid_quorum_subset ... ok
+test crash_recovery_replays_exactly_same_precommit_but_never_a_conflict ... ok
+test restarted_signer_restores_exact_durable_precommit_without_another_qc ... ok
+test non_nil_precommit_persists_lock_and_restart_rejects_conflicting_prevote ... ok
+test conflicting_lock_requires_verified_higher_round_quorum ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+     Running tests/bft_session_v043.rs (target/debug/deps/bft_session_v043-d59fa0f0f79eb5d1)
+
+running 8 tests
+test journal_is_bound_to_exact_validator_set_and_chain ... ok
+test candidate_proof_rejects_wrong_leader_bad_block_and_tampering ... ok
+test phase_gates_prevent_unauthenticated_ordering_and_false_quorum ... ok
+test timeout_quorum_closes_unfinished_round_without_certifying_block ... ok
+test journal_reopens_and_revalidates_messages_and_fails_closed_on_corruption ... ok
+test weighted_quorum_uses_voting_power_and_not_signature_count ... ok
+test signed_proposal_and_phase_gated_three_of_four_certificate ... ok
+test four_independent_loopback_receivers_collect_full_research_sequence ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.22s
+
+     Running tests/bft_wire_v042.rs (target/debug/deps/bft_wire_v042-4037bf855ff1a36a)
+
+running 4 tests
+test inbox_rejects_cross_round_and_conflicting_votes ... ok
+test rejects_forged_votes_and_wrong_chain_and_round ... ok
+test timeout_votes_cross_tcp_and_require_strict_quorum ... ok
+test independently_listening_nodes_collect_signed_votes_over_real_tcp ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.93s
+
+     Running tests/block1_baseline.rs (target/debug/deps/block1_baseline-92136a86bf3fffc4)
+
+running 1 test
+PASS Spider Block 01 integrity: 54 files, SHA-256, Cargo and release identity
+SCOPE: reproducible local baseline; does not constitute a digital signature, Rust build or security audit
+PASS Block 1 baseline: independent Bech32m, TX preimages/TXIDs, negative mutations, Cargo lock & devnet boundaries
+SCOPE: static/cryptographic fixture gate; not Rust compilation, BFT proof, or security audit
+test block1_independent_protocol_and_devnet_guardrails ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/consensus_v04.rs (target/debug/deps/consensus_v04-ae40bad14e03e1e4)
+
+running 8 tests
+test unknown_validator_and_invalid_validator_set_are_rejected ... ok
+test signing_lock_persists_after_restart_and_rejects_conflicting_hash ... ok
+test uncanonical_deserialized_validator_sets_are_rejected ... ok
+test signatures_are_bound_to_chain_genesis_round_step_and_block_hash ... ok
+test strict_quorum_rejects_exactly_two_thirds_and_duplicate_signers ... ok
+test weighted_quorum_counts_power_not_number_of_signatures ... ok
+test precommit_requires_valid_prevote_certificate_and_same_height_lock ... ok
+test three_of_four_generate_valid_two_phase_certificates_and_verify_block ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/finality_gate_block2.rs (target/debug/deps/finality_gate_block2-778812ced07391c9)
+
+running 11 tests
+test symlinked_manifest_or_owner_file_is_rejected ... ok
+test timeout_qc_journal_refuses_symlinked_certificates ... ok
+test tampered_history_or_orphan_staging_fails_closed_on_restart ... ok
+test evidence_export_fails_closed_if_file_changes_after_replay ... ok
+test journal_ownership_survives_clean_reopen_without_deleting_owner_inode ... ok
+test round_one_evidence_requires_authenticated_round_zero_timeout_quorum ... ok
+test insufficient_or_corrupt_quorum_never_updates_state ... ok
+test timeout_qc_journal_rejects_gap_future_entry_and_wrong_network ... ok
+test timeout_qc_journal_replays_quorum_round_and_enforces_single_owner ... ok
+test advanced_block2_certified_node::only_authenticated_evidence_commits_and_replays_on_restart ... ok
+test two_heights_commit_only_with_full_evidence_and_recover ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+     Running tests/node_v02.rs (target/debug/deps/node_v02-673595cc484f84c0)
+
+running 5 tests
+test cannot_open_two_nodes_on_same_storage ... ok
+test rejects_different_genesis_after_restart ... ok
+test invalid_queue_does_not_advance_state_or_nonce ... ok
+test invalid_stored_block_fails_recovery_and_does_not_overwrite ... ok
+test persistent_recovery_preserves_exact_token_transfer_and_spd_fee ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/p2p_v03.rs (target/debug/deps/p2p_v03-9f2100375b5715d7)
+
+running 5 tests
+test mismatched_genesis_rejected_before_any_block_is_applied ... ok
+test synchronizing_pending_queue_is_refused ... ok
+test remote_submit_fails_closed_without_creating_block ... ok
+test two_independent_nodes_sync_explicit_unfinalized_demo_block_and_restart ... ok
+test different_history_refused_without_overwriting_local_state ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/protocol.rs (target/debug/deps/protocol-e8abaaa6a3b51194)
+
+running 11 tests
+test address_checksum_and_prefix ... ok
+test invalid_genesis_minting_rejected ... ok
+test recipient_public_key_mismatch_rejected ... ok
+test noncanonical_hex_does_not_create_alternate_transaction_ids ... ok
+test no_double_spend_or_partial_balance_mutation ... ok
+test wrong_chain_and_expired_transactions_rejected ... ok
+test full_token_amount_with_fee_only_in_spd ... ok
+test invalid_signature_and_tampering_rejected ... ok
+test block_roots_are_verified_and_invalid_blocks_atomic ... ok
+test zero_fee_unknown_asset_and_excessive_gas_price_rejected ... ok
+test replay_and_wrong_nonce_rejected_without_state_changes ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/vectors.rs (target/debug/deps/vectors-14244c351a806fcf)
+
+running 1 test
+test independent_ed25519_bech32m_signing_and_txid_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

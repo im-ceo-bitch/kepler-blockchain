@@ -49,6 +49,7 @@ impl Drop for Scratch {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Explicit adversarial fixture dimensions.
 fn qc(
     root: &Scratch,
     set: &ValidatorSet,

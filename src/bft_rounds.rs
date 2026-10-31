@@ -122,6 +122,7 @@ fn timed_out(
 /// from the immediately preceding round when advancing beyond round zero.
 /// `candidate` comes from the deterministic elected leader *in the simulation*;
 /// real P2P proposal authentication is deliberately not claimed here.
+#[allow(clippy::too_many_arguments)] // Existing explicit research simulator API.
 pub fn simulate_round(
     ledger: &Ledger,
     set: &ValidatorSet,

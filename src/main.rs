@@ -107,6 +107,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("demo") => demo(),
+        Some("validator") => {
+            let config = args
+                .next()
+                .ok_or("usage: spider-node validator <private-lab-config.json>")?;
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            spider_chain::bft_runtime::run(&config)
+        }
         Some("dev-block") => {
             let dir = args
                 .next()
