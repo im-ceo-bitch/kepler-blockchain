@@ -31,3 +31,7 @@ pub const BASE_TRANSFER_GAS: u64 = 21_000;
 pub const DEVNET_CHAIN_ID: &str = "spider-devnet-1";
 
 pub mod bft_runtime;
+
+// Block 3: certified-only devnet synchronization; no public peer discovery.
+#[path = "block3/certified_sync.rs"]
+pub mod certified_sync;
