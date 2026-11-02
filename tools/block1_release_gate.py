@@ -22,6 +22,7 @@ BLOCK2_OWNED = frozenset({
     # Active consensus reactor, local harness and regression suite are Block 2
     # code. Cargo tests and Clippy, not frozen Block 1 source hashes, gate them.
     'src/bft_reactor.rs', 'src/bft_runtime.rs', 'tests/bft_reactor.rs',
+    'tests/bft_reactor_hardening.rs',
     'src/lib.rs', 'src/p2p.rs', 'src/finality_gate.rs',
     'src/bft_safe_signer.rs', 'tests/bft_safe_signer.rs',
     'tests/p2p_v03.rs', 'tests/finality_gate_block2.rs',

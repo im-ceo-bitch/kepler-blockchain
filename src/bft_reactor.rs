@@ -8,7 +8,9 @@ use crate::{
     block::Block,
     consensus::{SignedTimeout, TimeoutCertificate, ValidatorSet, VoteGuard, VoteStep},
     finality_gate::{
-        certified_node::CertifiedNode, view_change::JustifiedProposal, FinalityEvidence,
+        certified_node::CertifiedNode,
+        view_change::{JustifiedProposal, MAX_VIEW_CHANGE_ROUND},
+        FinalityEvidence,
     },
     ledger::Genesis,
     tx::SignedTransfer,
@@ -16,13 +18,15 @@ use crate::{
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, String>;
-const MAX_ROUND: u32 = 32;
+// No 32-round consensus limit: the authenticated round limit is shared with
+// proposal/finality verification. Persistence size and journal record caps
+// still impose a resource ceiling; hitting those caps fails closed.
 const MAX_STATE: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +78,8 @@ pub struct Reactor {
     signer: Phase2SafeSigner,
     node: CertifiedNode,
     state: State,
+    // A failed durability barrier makes this process unsafe to keep using.
+    poisoned: bool,
 }
 impl Reactor {
     pub fn open(
@@ -118,15 +124,24 @@ impl Reactor {
             }
             State::new(&set, node.height() + 1)
         };
-        let result = Self {
+        let mut result = Self {
             root,
             set,
             key,
             signer,
             node,
             state,
+            poisoned: false,
         };
         result.validate_state()?;
+        // Legacy snapshots could persist the Polka while omitting the
+        // authenticated proposal and its individual prevotes. Reconstruct
+        // that verifiable material before joining the network. On any
+        // inconsistent replay (including an equivocated slot), fail closed.
+        if let Some((proposal, qc)) = result.state.valid.clone() {
+            result.remember_polka(proposal, qc)?;
+            result.validate_state()?;
+        }
         result.save()?;
         Ok(result)
     }
@@ -140,6 +155,7 @@ impl Reactor {
         self.node.journal.ledger.state_root()
     }
     pub fn submit(&mut self, tx: SignedTransfer, timestamp: u64) -> Result<String> {
+        self.ensure_healthy()?;
         self.node.submit(tx, timestamp)
     }
     /// Verified but NOT final transfers, to be relayed to the next proposer.
@@ -154,6 +170,22 @@ impl Reactor {
     }
     pub fn evidence(&self, height: u64) -> Result<FinalityEvidence> {
         self.node.journal.evidence_at(height)
+    }
+    fn ensure_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err("reactor durability uncertain; stop and restart validator".into());
+        }
+        Ok(())
+    }
+    fn persist_or_poison(&mut self) -> Result<()> {
+        self.ensure_healthy()?;
+        if let Err(error) = self.save() {
+            self.poisoned = true;
+            return Err(format!(
+                "reactor persistence failed; restart required: {error}"
+            ));
+        }
+        Ok(())
     }
     fn save(&self) -> Result<()> {
         let bytes = serde_json::to_vec(&self.state).map_err(|e| e.to_string())?;
@@ -179,11 +211,19 @@ impl Reactor {
     }
     fn validate_state(&self) -> Result<()> {
         let s = &self.state;
-        if s.round > MAX_ROUND
+        if s.height != self.node.height().checked_add(1).ok_or("height overflow")?
+            || s.round > MAX_VIEW_CHANGE_ROUND
             || s.rounds.len() != s.round as usize
-            || s.proposals.len() > 33
-            || s.votes.len() > 66 * self.set.members.len()
-            || s.timeouts.len() > 33 * self.set.members.len()
+            || s.proposals.len() > (s.round as usize).saturating_add(1)
+            || s.votes.len()
+                > (s.round as usize)
+                    .saturating_add(1)
+                    .saturating_mul(self.set.members.len())
+                    .saturating_mul(2)
+            || s.timeouts.len()
+                > (s.round as usize)
+                    .saturating_add(1)
+                    .saturating_mul(self.set.members.len())
         {
             return Err("invalid reactor bounds".into());
         }
@@ -197,14 +237,26 @@ impl Reactor {
             }
             p.verify(&self.set, &self.node.journal.ledger)?;
         }
+        let mut vote_slots = BTreeSet::new();
         for v in &s.votes {
             v.verify(&self.set).map_err(|e| e.to_string())?;
+            let step = match v.step {
+                VoteStep::Prevote => 1_u8,
+                VoteStep::Precommit => 2_u8,
+            };
+            if !vote_slots.insert((v.round, step, v.signer.clone())) {
+                return Err("duplicate or equivocated persisted vote slot".into());
+            }
             if v.height != s.height || v.round > s.round {
                 return Err("invalid stored vote slot".into());
             }
         }
+        let mut timeout_slots = BTreeSet::new();
         for t in &s.timeouts {
             t.verify(&self.set).map_err(|e| e.to_string())?;
+            if !timeout_slots.insert((t.round, t.signer.clone())) {
+                return Err("duplicate or equivocated persisted timeout slot".into());
+            }
             if t.height != s.height || t.round > s.round {
                 return Err("invalid stored timeout slot".into());
             }
@@ -236,6 +288,16 @@ impl Reactor {
     }
     fn remember_polka(&mut self, p: JustifiedProposal, qc: Phase2Quorum) -> Result<bool> {
         self.verify_polka(&p, &qc)?;
+        // A Polka can be the first authenticated packet received for a block.
+        // Preserve its independently verified proposal, otherwise delayed
+        // precommits can never finalize after lost/reordered Proposal packets.
+        let mut changed = self.remember_proposal(p.clone())?;
+        // Polka carries an authenticated quorum. Retain those signed prevotes
+        // as well: finality requires BOTH independently checkable QCs, and a
+        // peer may never receive the separate prevote packets after restart.
+        for vote in qc.votes.iter().cloned() {
+            changed |= self.accept(Message::Vote(vote))?;
+        }
         if self
             .state
             .valid
@@ -243,9 +305,32 @@ impl Reactor {
             .is_none_or(|(old, _)| old.proposal.round < p.proposal.round)
         {
             self.state.valid = Some((p, qc));
-            return Ok(true);
+            changed = true;
         }
-        Ok(false)
+        Ok(changed)
+    }
+    /// Replayed proposal metadata is not signed, but its valid-round quorum
+    /// is independently authenticated against the signed block commitment.
+    /// Never let a stripped proposal permanently hide an authentic later QC.
+    /// We accept only monotonically stronger verified justifications and do
+    /// not change the nominated signed block or the active round.
+    fn remember_proposal(&mut self, p: JustifiedProposal) -> Result<bool> {
+        let round = p.proposal.round;
+        if round > self.state.round {
+            return Err("proposal from an unknown future round".into());
+        }
+        if let Some(old) = self.state.proposals.get(&round) {
+            if old.proposal.block.hash != p.proposal.block.hash {
+                return Err("leader equivocation".into());
+            }
+            if p.valid_round > old.valid_round {
+                self.state.proposals.insert(round, p);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.state.proposals.insert(round, p);
+        Ok(true)
     }
     // A leader's signed proposal carries an authenticated chain of timeout
     // certificates for all preceding rounds. A lagging validator must be able
@@ -255,7 +340,7 @@ impl Reactor {
         if proposal.proposal.height != self.state.height {
             return Err("proposal belongs to another active height".into());
         }
-        if proposal.proposal.round > MAX_ROUND {
+        if proposal.proposal.round > MAX_VIEW_CHANGE_ROUND {
             return Err("proposal exceeds reactor round bound".into());
         }
         while self.state.round < proposal.proposal.round {
@@ -270,20 +355,41 @@ impl Reactor {
         Ok(())
     }
     pub fn receive(&mut self, message: Message) -> Result<()> {
+        self.ensure_healthy()?;
         // Reject invalid remote input without mutating the working state.
+        // Certificate append is a separate durable transaction: on partial I/O
+        // failure the only safe action is to stop signing until clean replay.
+        let incoming_height = match &message {
+            Message::Commit(proof) if proof.proposal.height > self.node.height() => {
+                Some(proof.proposal.height)
+            }
+            _ => None,
+        };
+        let previous_height = self.node.height();
         let previous = self.state.clone();
         let changed = match self.accept(message) {
             Ok(changed) => changed,
             Err(e) => {
                 self.state = previous;
+                if self.node.height() != previous_height
+                    || incoming_height.is_some_and(|h| {
+                        let journal = self.root.join("certified");
+                        journal.join(format!(".staging-{h:020}")).exists()
+                            || journal.join(format!("{h:020}.json")).exists()
+                    })
+                {
+                    self.poisoned = true;
+                    return Err(format!(
+                        "certified journal may have changed; restart required: {e}"
+                    ));
+                }
                 return Err(e);
             }
         };
         // Retransmitted votes, certificates and blocks are normal in BFT.
-        // Do not fsync an unchanged snapshot on every network replay: doing so
-        // can starve a lagging validator of time to receive the finality QC.
+        // Avoid rewriting an unchanged snapshot on network replay.
         if changed {
-            self.save()?;
+            self.persist_or_poison()?;
         }
         Ok(())
     }
@@ -294,19 +400,14 @@ impl Reactor {
                 if p.proposal.height != self.state.height {
                     return Err("proposal is not in active height".into());
                 }
-                // Old, already-verified proposals are normal after a view change.
-                if p.proposal.round < self.state.round {
-                    return Ok(false);
+                // Store previously unseen, independently authenticated historical
+                // proposals even after view change. Their delayed votes may form
+                // a finality QC; dropping them prevents certified catch-up.
+                // Never rewind the active round or sign a historical ballot.
+                if p.proposal.round > self.state.round {
+                    self.advance_with_proposal(&p)?;
                 }
-                self.advance_with_proposal(&p)?;
-                if let Some(old) = self.state.proposals.get(&p.proposal.round) {
-                    if old.proposal.block.hash != p.proposal.block.hash {
-                        return Err("leader equivocation".into());
-                    }
-                    return Ok(false);
-                } else {
-                    self.state.proposals.insert(p.proposal.round, p);
-                }
+                return self.remember_proposal(p);
             }
             Message::Vote(v) => {
                 v.verify(&self.set).map_err(|e| e.to_string())?;
@@ -354,7 +455,7 @@ impl Reactor {
                 if r < self.state.round {
                     return Ok(false);
                 }
-                if r != self.state.round || r >= MAX_ROUND {
+                if r != self.state.round || r >= MAX_VIEW_CHANGE_ROUND {
                     return Err("round outside bounded reactor".into());
                 }
                 self.state.rounds.push(qc);
@@ -396,14 +497,16 @@ impl Reactor {
     }
     /// Caller supplies monotonic timer events. Repeated timeouts are idempotent.
     pub fn timeout(&mut self) -> Result<()> {
+        self.ensure_healthy()?;
         if self.state.intent.is_none() {
             self.state.intent = Some(Ballot::Nil);
         }
         self.state.timed_out = true;
-        self.save()
+        self.persist_or_poison()
     }
     /// Execute one deterministic reactor turn. Persist before releasing messages.
     pub fn tick(&mut self, timestamp: u64) -> Result<Vec<Message>> {
+        self.ensure_healthy()?;
         let id = hex::encode(self.key.verifying_key().to_bytes());
         let h = self.state.height;
         let r = self.state.round;
@@ -413,7 +516,7 @@ impl Reactor {
             let hash = &p.proposal.block.hash;
             if let Some(pv) = self.quorum(pr, VoteStep::Prevote, hash) {
                 if self.remember_polka(p.clone(), pv.clone())? {
-                    self.save()?;
+                    self.persist_or_poison()?;
                 }
                 if let Some(pc) = self.quorum(pr, VoteStep::Precommit, hash) {
                     let evidence = FinalityEvidence {
@@ -436,7 +539,7 @@ impl Reactor {
                 .cloned()
                 .collect(),
         };
-        if r < MAX_ROUND && tc.verify(&self.set, h, r).is_ok() {
+        if r < MAX_VIEW_CHANGE_ROUND && tc.verify(&self.set, h, r).is_ok() {
             self.receive(Message::Round(tc))?;
             return self.outbox();
         }
@@ -453,27 +556,50 @@ impl Reactor {
             };
             // Reserve the full candidate BEFORE proposer signing; timestamp and
             // mempool changes after restart cannot cause an alternate proposal.
-            let candidate_path = self.root.join(format!("candidate-{h}-{r}.json"));
-            let block: Block = if candidate_path.exists() {
-                let bytes = fs::read(&candidate_path).map_err(|e| e.to_string())?;
-                if bytes.len() > MAX_STATE {
-                    return Err("candidate too large".into());
+            // Candidate reservations are part of the signing safety boundary.
+            // Even a pre-signature failed write may leave a partial candidate
+            // behind. Never resume in-process or silently sign another block.
+            let reservation = (|| -> Result<Block> {
+                let candidate_path = self.root.join(format!("candidate-{h}-{r}.json"));
+                if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
+                    if !meta.is_file()
+                        || meta.file_type().is_symlink()
+                        || meta.len() > MAX_STATE as u64
+                    {
+                        return Err("unsafe candidate reservation".into());
+                    }
+                    let bytes = fs::read(&candidate_path).map_err(|e| e.to_string())?;
+                    if bytes.len() > MAX_STATE {
+                        return Err("candidate too large".into());
+                    }
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+                } else {
+                    let bytes = serde_json::to_vec(&block).map_err(|e| e.to_string())?;
+                    if bytes.len() > MAX_STATE {
+                        return Err("candidate too large".into());
+                    }
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate_path)
+                        .map_err(|e| e.to_string())?;
+                    f.write_all(&bytes)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| e.to_string())?;
+                    File::open(&self.root)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|e| e.to_string())?;
+                    Ok(block)
                 }
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
-            } else {
-                let bytes = serde_json::to_vec(&block).map_err(|e| e.to_string())?;
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate_path)
-                    .map_err(|e| e.to_string())?;
-                f.write_all(&bytes)
-                    .and_then(|_| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                File::open(&self.root)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                block
+            })();
+            let block = match reservation {
+                Ok(block) => block,
+                Err(error) => {
+                    self.poisoned = true;
+                    return Err(format!(
+                        "candidate reservation unsafe; restart required: {error}"
+                    ));
+                }
             };
             let proposal = SignedProposal::sign(
                 &self.set,
@@ -502,7 +628,7 @@ impl Reactor {
                         .eligible_ballot(h, r, target, p.valid_round_qc.as_ref())
                         .map_err(|e| e.to_string())?,
                 );
-                self.save()?;
+                self.persist_or_poison()?;
             }
         }
         let unlock = match (
@@ -521,7 +647,7 @@ impl Reactor {
             if let (Ballot::Block(hash), Some(p)) = (&target, &proposal) {
                 if let Some(qc) = self.quorum(r, VoteStep::Prevote, hash) {
                     if self.remember_polka(p.clone(), qc.clone())? {
-                        self.save()?;
+                        self.persist_or_poison()?;
                     }
                     let vote = self
                         .signer

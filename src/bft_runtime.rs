@@ -8,6 +8,7 @@ use crate::{
 };
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     fs,
@@ -90,6 +91,52 @@ pub fn import_signed_batch(
         }
     }
     Ok((queued, rejected))
+}
+
+// A replayable reactor has to retain old evidence, but retransmitting the
+// entire history at the same cadence as current-round votes causes queue
+// amplification after a partition. This is transport scheduling only: the
+// receiver still verifies every signature and certificate without exceptions.
+const HISTORY_REPLAY_INTERVAL_MS: u64 = 900;
+const HISTORY_MESSAGES_PER_REPLAY: usize = 32;
+
+fn partition_consensus_gossip(
+    messages: Vec<Message>,
+    current_round: u32,
+) -> (Vec<Message>, Vec<Message>) {
+    let mut priority = Vec::new();
+    let mut history = Vec::new();
+    for message in messages {
+        let is_priority = match &message {
+            Message::Commit(_) | Message::Round(_) | Message::Polka(_, _) => true,
+            Message::Proposal(p) => p.proposal.round == current_round,
+            Message::Vote(v) => v.round == current_round,
+            Message::Timeout(t) => t.round == current_round,
+        };
+        if is_priority {
+            priority.push(message);
+        } else {
+            history.push(message);
+        }
+    }
+    (priority, history)
+}
+
+// Round-robin replay guarantees that *every* historical signed message is
+// eventually offered to peers. The cursor survives successive loop turns and
+// resets naturally when a new block replaces the active reactor state.
+fn rotating_replay<T: Clone>(history: &[T], cursor: &mut usize, budget: usize) -> Vec<T> {
+    if history.is_empty() || budget == 0 {
+        *cursor = 0;
+        return Vec::new();
+    }
+    let count = budget.min(history.len());
+    let start = *cursor % history.len();
+    let selected = (0..count)
+        .map(|offset| history[(start + offset) % history.len()].clone())
+        .collect();
+    *cursor = (start + count) % history.len();
+    selected
 }
 
 fn receive(mut stream: TcpStream) -> Result<Incoming, Box<dyn Error>> {
@@ -178,7 +225,10 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
     let mut malformed_frames = 0u64;
     let mut last_frame_error = String::new();
     let mut last_gossip = Instant::now();
+    let mut last_history_replay = Instant::now();
+    let mut history_replay_cursor = 0usize;
     let mut last_gossip_slot = (u64::MAX, u32::MAX);
+    let mut last_priority_digest: Option<[u8; 32]> = None;
     let mut rejected = 0u64;
     let mut transport_failures = 0u64;
     let mut last_rejection = String::new();
@@ -255,39 +305,73 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
             // ledger, not a second simulator or unsynchronized mirror.
             let _ = crate::certified_rpc::poll_validator_wallet_rpc(read_only, &reactor)?;
         }
-        // Broadcast a complete authenticated snapshot periodically or as soon
-        // as the active height/round changes. Flooding the same full vote set
-        // every 100 ms stalls slow readers and obscures timeout certificates.
-        // Since every packet is replayed, transport loss cannot permanently
-        // remove a signed certificate from the private laboratory network.
+        // Send current-round votes, proposals, timeouts and QC/commit evidence
+        // promptly; replay old messages at a separate bounded cadence. During
+        // the 2+2 partition recovery test, re-sending every historical vote
+        // every 350ms congested the single-threaded loopback receive loop.
+        // Historical evidence is not discarded: rotating_replay is fair.
         let gossip_slot = (reactor.height(), reactor.round());
-        if gossip_slot != last_gossip_slot || last_gossip.elapsed() >= Duration::from_millis(350) {
-            // Batch immutable signed messages to bound outgoing connections.
-            // A bounded batch also prevents the receiver from having to parse
-            // a giant frame before advancing its local round timer.
+        if gossip_slot.0 != last_gossip_slot.0 {
+            // History belongs to a specific height. Restart replay from the
+            // beginning when the finalized height changes.
+            history_replay_cursor = 0;
+        }
+        let (priority, history) = partition_consensus_gossip(messages, gossip_slot.1);
+        // Newly signed votes must not wait for the next retransmit timer.
+        // A hash of authenticated output is only a local scheduling hint, not
+        // any kind of consensus proof or signature.
+        let hashed = Sha256::digest(serde_json::to_vec(&priority)?);
+        let mut priority_digest = [0_u8; 32];
+        priority_digest.copy_from_slice(&hashed);
+        let urgent_due = gossip_slot != last_gossip_slot
+            || last_priority_digest != Some(priority_digest)
+            || last_gossip.elapsed() >= Duration::from_millis(350);
+        let history_due =
+            last_history_replay.elapsed() >= Duration::from_millis(HISTORY_REPLAY_INTERVAL_MS);
+        if urgent_due || history_due {
+            let backfill = if history_due {
+                rotating_replay(
+                    &history,
+                    &mut history_replay_cursor,
+                    HISTORY_MESSAGES_PER_REPLAY,
+                )
+            } else {
+                Vec::new()
+            };
+            // Put current round and finality first in the TCP accept queue.
+            // A fixed frame cap prevents an old-state replay from blocking
+            // timeouts or new signatures for a complete loop turn.
             let mut frames = Vec::new();
-            for batch in messages.chunks(16) {
+            if urgent_due {
+                for batch in priority.chunks(16) {
+                    let bytes = serde_json::to_vec(batch)?;
+                    if bytes.len() > FRAME {
+                        return Err("priority consensus batch exceeds frame limit".into());
+                    }
+                    frames.push(bytes);
+                }
+            }
+            for batch in backfill.chunks(16) {
                 let bytes = serde_json::to_vec(batch)?;
                 if bytes.len() > FRAME {
-                    return Err("consensus batch exceeds frame limit".into());
+                    return Err("historical consensus batch exceeds frame limit".into());
                 }
                 frames.push(bytes);
             }
-            // Relay the bounded pending queue to every static validator.
-            // A future-round leader receives the transfer even when the
-            // first ingress node is not the current proposer. Each peer
-            // independently runs the same validation path on receipt.
-            // Consensus evidence always goes first; pending transfers never
-            // change the finalized ledger or the certified RPC directly.
-            for batch in reactor.pending_transfers().chunks(TX_BATCH_LIMIT) {
-                let bytes = serde_json::to_vec(&TransferBatch {
-                    kind: "signed_transfers_v1".into(),
-                    transfers: batch.to_vec(),
-                })?;
-                if bytes.len() > FRAME {
-                    return Err("transfer relay frame too large".into());
+            // Signed transfers are not certificates, and may never preempt
+            // consensus evidence. Rejected transfers still take the same
+            // verification path on every receiving validator.
+            if urgent_due {
+                for batch in reactor.pending_transfers().chunks(TX_BATCH_LIMIT) {
+                    let bytes = serde_json::to_vec(&TransferBatch {
+                        kind: "signed_transfers_v1".into(),
+                        transfers: batch.to_vec(),
+                    })?;
+                    if bytes.len() > FRAME {
+                        return Err("transfer relay frame too large".into());
+                    }
+                    frames.push(bytes);
                 }
-                frames.push(bytes);
             }
             for addr in &c.peers {
                 for frame in &frames {
@@ -296,8 +380,14 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            last_gossip = Instant::now();
-            last_gossip_slot = gossip_slot;
+            if urgent_due {
+                last_gossip = Instant::now();
+                last_gossip_slot = gossip_slot;
+                last_priority_digest = Some(priority_digest);
+            }
+            if history_due {
+                last_history_replay = Instant::now();
+            }
         }
         if !c.wallet_devnet_live && reactor.height() >= c.target_height {
             let first = *finished.get_or_insert_with(Instant::now);
@@ -349,6 +439,48 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod block3_relay_wire_tests {
     use super::*;
+
+    #[test]
+    fn historical_replay_is_fair_and_does_not_preempt_current_vote_or_qc() {
+        use crate::{
+            bft_phase2::{Ballot, Phase2Vote},
+            consensus::{TimeoutCertificate, VoteStep},
+        };
+        let vote = |round| {
+            Message::Vote(Phase2Vote {
+                chain_id: String::new(),
+                genesis_hash: String::new(),
+                validator_set_hash: String::new(),
+                height: 1,
+                round,
+                step: VoteStep::Prevote,
+                target: Ballot::Nil,
+                signer: String::new(),
+                signature: String::new(),
+            })
+        };
+        let (priority, old) = partition_consensus_gossip(
+            vec![
+                vote(0),
+                vote(2),
+                Message::Round(TimeoutCertificate { votes: vec![] }),
+                vote(1),
+            ],
+            2,
+        );
+        assert_eq!(priority.len(), 2);
+        assert!(matches!(&priority[0], Message::Vote(v) if v.round == 2));
+        assert!(matches!(&priority[1], Message::Round(_)));
+        assert_eq!(old.len(), 2);
+        let mut cursor = 0;
+        let a = rotating_replay(&[0, 1, 2, 3, 4], &mut cursor, 2);
+        let b = rotating_replay(&[0, 1, 2, 3, 4], &mut cursor, 2);
+        let c = rotating_replay(&[0, 1, 2, 3, 4], &mut cursor, 2);
+        assert_eq!(a, vec![0, 1]);
+        assert_eq!(b, vec![2, 3]);
+        assert_eq!(c, vec![4, 0]);
+        assert_eq!(cursor, 1);
+    }
 
     #[test]
     fn signed_transfer_frames_have_a_separate_explicit_wire_type() {

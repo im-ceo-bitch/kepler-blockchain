@@ -514,14 +514,41 @@ fn valid_round_qc_carries_locked_value_to_new_leader_after_restart() {
         l.nodes[i] = None;
         l.nodes[i] = Some(l.open(i));
     }
+    // Check the *actual* valid-round recovery after a durable restart, before
+    // replaying the old precommits. These authenticated precommits are allowed
+    // to finish round 0 later, so finality need not have proposal.round == 1.
+    let new_leader = l.leader(1);
+    let carried = l.nodes[new_leader]
+        .as_mut()
+        .unwrap()
+        .tick(20)
+        .unwrap()
+        .into_iter()
+        .find_map(|m| match m {
+            Message::Proposal(p) if p.proposal.round == 1 => Some(p),
+            _ => None,
+        })
+        .expect("round-1 leader must preserve the locked block after restart");
+    assert_eq!(carried.proposal.block.hash, hash);
+    assert_eq!(carried.valid_round, Some(0));
+    assert!(carried.valid_round_qc.is_some());
+    let genesis_ledger = Ledger::from_genesis(l.genesis.clone()).unwrap();
+    carried.verify(&l.set, &genesis_ledger).unwrap();
+    let mut forged = carried.clone();
+    forged.valid_round_qc.as_mut().unwrap().votes[0].signature = "00".repeat(64);
+    assert!(forged.verify(&l.set, &genesis_ledger).is_err());
+
     for t in 20..30 {
         l.exchange(&[0; 4], t);
     }
     l.agree(1);
     for n in l.nodes.iter().flatten() {
         let e = n.evidence(1).unwrap();
-        assert_eq!(e.proposal.round, 1);
+        // A valid old precommit QC may commit in round 0; otherwise the
+        // new leader's justified round-1 proposal may be certified.
+        assert!(matches!(e.proposal.round, 0 | 1));
         assert_eq!(e.proposal.block.hash, hash);
+        e.verify(&l.set, &genesis_ledger).unwrap();
     }
 }
 

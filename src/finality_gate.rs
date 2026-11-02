@@ -39,7 +39,7 @@ impl FinalityEvidence {
         // independently authenticated permission to leave EACH earlier round.
         // This is necessary, not sufficient, for a complete BFT view-change
         // protocol (the bundle does not transfer conflicting valid-round locks).
-        if round > 32 || self.view_changes.len() != round as usize {
+        if round > view_change::MAX_VIEW_CHANGE_ROUND || self.view_changes.len() != round as usize {
             return Err("missing, excess or unsupported signed view-change evidence".into());
         }
         for (expected, tc) in self.view_changes.iter().enumerate() {
@@ -465,7 +465,10 @@ pub mod view_change {
         ledger::Ledger,
     };
 
-    pub const MAX_VIEW_CHANGE_ROUND: u32 = 32;
+    // Shared protocol round domain. A finality bundle still has a strict
+    // 4-MiB durable size ceiling; reaching it is a resource refusal, not an
+    // independently invented 32-round consensus/finality disagreement.
+    pub const MAX_VIEW_CHANGE_ROUND: u32 = crate::consensus::MAX_VOTE_ROUND;
 
     /// A proposal may be valid in the current round without a previously observed
     /// polka, or may carry an authenticated polka from an earlier round.

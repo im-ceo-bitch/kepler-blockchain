@@ -80,19 +80,31 @@ class MTLSRelayTests(unittest.TestCase):
 
     def test_real_encrypted_peer_bridge_forwards_single_consensus_frame(self):
         target = listener()
-        target.settimeout(2)
+        # The TLS handshake and relay both run on separate threads.  A fixed
+        # three-second join is a scheduling race on a busy CI runner: an empty
+        # list is not proof that a frame was dropped.  Wait for completion with
+        # an explicit bound, and retain any receiver error for diagnosis.
+        target.settimeout(12)
         self.addCleanup(target.close)
         received = []
+        errors = []
+        finished = threading.Event()
+
         def capture():
             try:
                 connection, _ = target.accept()
                 with connection:
-                    connection.settimeout(3)
+                    connection.settimeout(12)
                     head = relay_module.read_exact(connection, 4)
                     n = struct.unpack('>I', head)[0]
+                    if not 1 <= n <= relay_module.MAX_FRAME:
+                        raise ValueError(f'invalid frame size: {n}')
                     received.append(relay_module.read_exact(connection, n))
-            except OSError:
-                return
+            except (OSError, ConnectionError, ValueError) as exc:
+                errors.append(repr(exc))
+            finally:
+                finished.set()
+
         thread = threading.Thread(target=capture, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 1)
@@ -105,8 +117,8 @@ class MTLSRelayTests(unittest.TestCase):
         payload = b'["signed-bft-test-frame"]'
         with socket.create_connection(local_host, timeout=2) as sock:
             sock.sendall(struct.pack('>I', len(payload)) + payload)
-        thread.join(3)
-        self.assertEqual(received, [payload])
+        self.assertTrue(finished.wait(12), 'mTLS relay did not deliver a frame within 12 seconds')
+        self.assertEqual(received, [payload], f'mTLS frame delivery failed: {errors}')
 
     def test_unapproved_client_certificate_denied_after_ca_verification(self):
         target = listener()
