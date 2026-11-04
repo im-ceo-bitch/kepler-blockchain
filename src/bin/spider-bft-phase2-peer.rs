@@ -37,6 +37,9 @@ use spider_chain::{
 
 const MAX_FRAME: usize = 32 * 1024;
 const RUN_TIMEOUT_PER_HEIGHT: Duration = Duration::from_secs(15);
+// The finalizing replica must keep gossiping signed evidence so a slightly
+// slower peer can catch up. This is NOT extra time to fabricate a quorum.
+const CERTIFIED_GOSSIP_GRACE: Duration = Duration::from_secs(5);
 const PACEMAKER_TIMEOUT: Duration = Duration::from_millis(2200);
 const MAX_RESEARCH_ROUND: u32 = 8;
 const IO_TIMEOUT: Duration = Duration::from_millis(350);
@@ -601,6 +604,19 @@ impl Peer {
 
     fn packets(&self) -> Vec<Packet> {
         let mut output = Vec::new();
+        // Certified evidence FIRST, earliest height first. A lagging replica
+        // can only verify/append height N+1 after its authenticated height N;
+        // advertising the newest proposal and votes ahead of the missing
+        // certified parent caused unnecessary rejection storms on CI.
+        // The journal itself verifies every block, QC and state transition.
+        for evidence in self.completed.values().take(16) {
+            output.push(Packet::Evidence(evidence.clone()));
+        }
+        // Old, signed round-change certificates let laggards verify the exact
+        // history required before applying a later-round proposal.
+        for certificate in self.timeout_qcs.values() {
+            output.push(Packet::TimeoutQc(certificate.clone()));
+        }
         if let Some(proposal) = &self.proposal {
             output.push(Packet::Proposal(proposal.clone()));
         }
@@ -612,14 +628,6 @@ impl Peer {
         }
         if let Some(vote) = &self.own_timeout {
             output.push(Packet::Timeout(vote.clone()));
-        }
-        for certificate in self.timeout_qcs.values() {
-            output.push(Packet::TimeoutQc(certificate.clone()));
-        }
-        // Signed historical evidence lets a slower validator catch up one
-        // height at a time without accepting unauthenticated height claims.
-        for evidence in self.completed.values().rev().take(16) {
-            output.push(Packet::Evidence(evidence.clone()));
         }
         output
     }
@@ -677,11 +685,15 @@ fn run_peer(
     let listener = TcpListener::bind(("127.0.0.1", base_port + index as u16))?;
     listener.set_nonblocking(true)?;
     let mut peer = Peer::new(index, &journal)?;
-    let deadline = Instant::now() + RUN_TIMEOUT_PER_HEIGHT * u32::try_from(target_height)?;
+    let commit_deadline = Instant::now() + RUN_TIMEOUT_PER_HEIGHT * u32::try_from(target_height)?;
+    let deadline = commit_deadline + CERTIFIED_GOSSIP_GRACE;
     let mut current_round = (peer.candidate.height, peer.round);
     let mut round_started = Instant::now();
     let mut certified_at: Option<Instant> = None;
     let mut last_broadcast = Instant::now() - Duration::from_secs(1);
+    let mut last_diagnostic = Instant::now();
+    let mut rejected_packets: u64 = 0;
+    let mut accepted_packets: u64 = 0;
     println!("SPIDER_BFT_PHASE2_RESEARCH validator={index} on localhost only");
     while Instant::now() < deadline {
         for _ in 0..48 {
@@ -693,8 +705,17 @@ fn run_peer(
                     match receive(stream) {
                         Ok(packet) => {
                             if peer.certified.ledger.height() < target_height {
-                                if let Err(reason) = peer.accept(packet) {
-                                    eprintln!("research peer rejected: {reason}");
+                                match peer.accept(packet) {
+                                    Ok(_) => accepted_packets += 1,
+                                    Err(reason) => {
+                                        rejected_packets += 1;
+                                        // Rejecting a stale or not-yet-verifiable
+                                        // packet must not imply accepting it. Keep
+                                        // bounded diagnostic output under replay.
+                                        if rejected_packets <= 8 || rejected_packets % 100 == 0 {
+                                            eprintln!("research peer rejected: {reason}");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -706,6 +727,9 @@ fn run_peer(
             }
         }
         if peer.certified.ledger.height() < target_height {
+            if Instant::now() >= commit_deadline {
+                break;
+            }
             peer.progress()?;
             if current_round != (peer.candidate.height, peer.round) {
                 current_round = (peer.candidate.height, peer.round);
@@ -724,7 +748,7 @@ fn run_peer(
         }
         // Keep retransmitting after own QC to allow slower peers to gather it.
         if let Some(first) = certified_at {
-            if first.elapsed() >= Duration::from_millis(1200) {
+            if first.elapsed() >= CERTIFIED_GOSSIP_GRACE {
                 println!(
                     "CERTIFIED_LEDGER_COMMIT validator={index} height={} block={} root={}",
                     peer.certified.ledger.height(),
@@ -756,9 +780,30 @@ fn run_peer(
             }
             last_broadcast = Instant::now();
         }
+        if last_diagnostic.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "research peer status index={index} height={} target={} round={} prevotes={} precommits={} timeout_qcs={} accepted={} rejected={}",
+                peer.certified.ledger.height(),
+                target_height,
+                peer.round,
+                peer.incoming.values().filter(|v| v.step == VoteStep::Prevote).count(),
+                peer.incoming.values().filter(|v| v.step == VoteStep::Precommit).count(),
+                peer.timeout_qcs.len(),
+                accepted_packets,
+                rejected_packets,
+            );
+            last_diagnostic = Instant::now();
+        }
         thread::sleep(Duration::from_millis(25));
     }
-    Err("no signed Phase-2 precommit quorum before research deadline".into())
+    Err(std::io::Error::other(format!(
+        "no signed Phase-2 precommit quorum before research deadline: validator={index}, height={}, target={target_height}, round={}, prevotes={}, precommits={}, timeout_qcs={}, accepted={accepted_packets}, rejected={rejected_packets}",
+        peer.certified.ledger.height(),
+        peer.round,
+        peer.incoming.values().filter(|v| v.step == VoteStep::Prevote).count(),
+        peer.incoming.values().filter(|v| v.step == VoteStep::Precommit).count(),
+        peer.timeout_qcs.len(),
+    )).into())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

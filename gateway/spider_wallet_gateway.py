@@ -147,9 +147,26 @@ class DurableQueue:
         with self.lock:
             self.conn.execute("DELETE FROM signed_pending WHERE id=?", (txid,))
 
-    def items(self):
+    def items(self, after: str = ""):
+        """Return one bounded, wrapping page in stable transaction-ID order.
+
+        A fixed oldest-first LIMIT would retry the same 16 entries forever
+        under an outage and starve every other transaction. The cursor is
+        deliberately independent of insertion time (which is not unique).
+        """
+        if after and not TX_ID.fullmatch(after):
+            raise ValueError("invalid replay cursor")
         with self.lock:
-            return self.conn.execute("SELECT id,body,created FROM signed_pending ORDER BY created LIMIT 16").fetchall()
+            rows = self.conn.execute(
+                "SELECT id,body,created FROM signed_pending WHERE id>? ORDER BY id LIMIT 16",
+                (after,),
+            ).fetchall()
+            if len(rows) < 16:
+                rows.extend(self.conn.execute(
+                    "SELECT id,body,created FROM signed_pending WHERE id<=? ORDER BY id LIMIT ?",
+                    (after, 16 - len(rows)),
+                ).fetchall())
+            return rows
 
 
 class State:
@@ -162,6 +179,7 @@ class State:
         self.reads = deque()
         self.posts = deque()
         self.stop = threading.Event()
+        self.replay_cursor = ""
 
     def rate(self, method: str) -> bool:
         now = time.monotonic()
@@ -192,23 +210,30 @@ class State:
         finally:
             conn.close()
 
-    def replay(self):
-        while not self.stop.wait(3):
-            for txid, body, created in self.queue.items():
-                if time.time() - created > 24 * 3600:
+    def replay_once(self):
+        """Recheck one fair page of previously signed transactions.
+
+        Never silently erase unfinalized signed requests because a wall-clock
+        timer elapsed: an outage is not certified finality. The 256-entry bound
+        remains in force; operations must handle stale entries explicitly.
+        """
+        for txid, body, _created in self.queue.items(after=self.replay_cursor):
+            self.replay_cursor = txid
+            try:
+                code, result = self.upstream(self.read_port, "GET", f"/v1/transactions/{txid}/status")
+                if code == 200 and result.get("id") == txid and result.get("finalized") is True:
                     self.queue.remove(txid)
                     continue
-                try:
-                    code, result = self.upstream(self.read_port, "GET", f"/v1/transactions/{txid}/status")
-                    if code == 200 and result.get("id") == txid and result.get("finalized") is True:
-                        self.queue.remove(txid)
-                        continue
-                    # Only the real reactor may accept this transaction. An HTTP
-                    # 202 is not a BFT proof, and duplicate/invalid 422 does not
-                    # authorize reporting finality to the wallet.
-                    self.upstream(self.submit_port, "POST", "/v1/transactions", body)
-                except (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException):
-                    pass
+                # A 202 is NOT finality. Never delete a signed request because
+                # an intermediate network hop rejected or lost a replay.
+                self.upstream(self.submit_port, "POST", "/v1/transactions", body)
+            except (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException):
+                # The original signed request stays durably queued for retry.
+                pass
+
+    def replay(self):
+        while not self.stop.wait(3):
+            self.replay_once()
 
 
 class Handler(BaseHTTPRequestHandler):

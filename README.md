@@ -82,3 +82,11 @@ A durable multi-value reactor and `spider-node validator` private runner are now
 implemented. See [acceptance and remaining limits](docs/BLOCK_02_REACTOR_ACCEPTANCE.md)
 and [executed checks](docs/BLOCK_02_VERIFICATION.txt). This bounded candidate is
 not a completed unbounded protocol or a production release.
+
+## 2026-11-04 research hardening candidate
+
+The cumulative CI repair, durable replay fairness patch, four-process
+partition/recovery regression gate, and independent state-root comparator are
+documented in [the 2026-11-04 release-gate report](docs/RELEASE_GATE_20261104.md).
+**No Rust build, GitHub run, four real remote servers, or security audit has
+been confirmed by this release package. It is NOT ready for mainnet.**

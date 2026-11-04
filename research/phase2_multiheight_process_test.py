@@ -37,6 +37,14 @@ def base_port():
     raise RuntimeError('unable to reserve four test ports')
 
 
+def peer_process_timeout(height: int) -> int:
+    # Match the native gate's 15s per height + 5s post-commit gossip +
+    # 9s margin for GitHub runner scheduling.
+    if not 1 <= height <= 16:
+        raise ValueError('invalid research height')
+    return 15 * height + 14
+
+
 def exercise(binary: Path, root: Path, members, height: int, should_succeed: bool,
              expect_round_change: bool = False):
     port = base_port()
@@ -44,8 +52,17 @@ def exercise(binary: Path, root: Path, members, height: int, should_succeed: boo
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in members]
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(procs)) as executor:
-            futures = [executor.submit(p.communicate, timeout=18 + 12 * height) for p in procs]
-            output = [f.result() for f in futures]
+            futures = [executor.submit(p.communicate, timeout=peer_process_timeout(height)) for p in procs]
+            output = []
+            for idx, proc, future in zip(members, procs, futures):
+                try:
+                    output.append(future.result())
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(
+                        f'validator={idx} exceeded process timeout at height={height}; '
+                        f'exit_codes={[p.poll() for p in procs]}; '
+                        f'stderr_tail={str(exc.stderr)[-600:]}'
+                    ) from exc
         fingerprints = set()
         for idx, process, (stdout, stderr) in zip(members, procs, output):
             succeeded = process.returncode == 0 and 'CERTIFIED_LEDGER_COMMIT' in stdout

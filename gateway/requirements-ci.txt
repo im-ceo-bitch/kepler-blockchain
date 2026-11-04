@@ -1,0 +1,2 @@
+# CI-only signature verification dependency; development and testnet only.
+cryptography==46.0.4
