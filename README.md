@@ -90,3 +90,28 @@ partition/recovery regression gate, and independent state-root comparator are
 documented in [the 2026-11-04 release-gate report](docs/RELEASE_GATE_20261104.md).
 **No Rust build, GitHub run, four real remote servers, or security audit has
 been confirmed by this release package. It is NOT ready for mainnet.**
+
+## 2026-11-24 — Four-validator LOCAL testnet operations candidate
+
+The additional [`testnet/` operator toolkit](testnet/README.md) provisions four
+unique test-only validator keys and a common genesis, starts four existing Rust
+BFT validators and an authenticated local Wallet gateway, and supplies a native
+E2E transaction + restart acceptance program. **This is a single-machine
+engineering candidate, not a public independently operated Testnet.** Its
+actual four-process acceptance and Cargo compilation must be run on a host
+with Rust; they were not runnable in the preparation environment.
+
+```bash
+python3 -m pip install -r gateway/requirements-ci.txt
+cargo build --locked --release --bin spider-validator
+python3 testnet/local_testnet.py init --directory node-data/local-testnet
+python3 testnet/local_testnet.py run --directory node-data/local-testnet --with-gateway
+# in another terminal:
+python3 testnet/local_testnet.py status --directory node-data/local-testnet
+python3 testnet/local_testnet.py transfer --directory node-data/local-testnet --via-gateway
+```
+
+A full local release gate is `bash testnet/verify.sh` and a standalone isolated
+E2E gate is `python3 testnet/acceptance.py --directory node-data/acceptance-001`.
+Unresolved public Testnet and mainnet blockers are documented in
+[`docs/TESTNET_RELEASE_GATES_20261124.md`](docs/TESTNET_RELEASE_GATES_20261124.md).
