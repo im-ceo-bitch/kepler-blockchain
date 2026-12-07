@@ -158,6 +158,17 @@ impl Reactor {
         self.ensure_healthy()?;
         self.node.submit(tx, timestamp)
     }
+    pub fn submit_identity(
+        &mut self,
+        op: crate::identity::SignedOperation,
+        timestamp: u64,
+    ) -> Result<String> {
+        self.ensure_healthy()?;
+        self.node.submit_identity(op, timestamp)
+    }
+    pub fn pending_identity(&self) -> &[crate::identity::SignedOperation] {
+        self.node.pending_identity()
+    }
     /// Verified but NOT final transfers, to be relayed to the next proposer.
     /// Callers must never interpret this queue as certified ledger state.
     pub fn pending_transfers(&self) -> &[SignedTransfer] {

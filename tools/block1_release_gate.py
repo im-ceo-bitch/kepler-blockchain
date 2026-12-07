@@ -14,7 +14,7 @@ import re
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = 'docs/BLOCK_01_SHA256.txt'
+MANIFEST = 'docs/IDENTITY-LEGACY-SHA256.txt'
 EXPECTED_VERSION = '0.5.2'
 # Explicitly evolving Block 2 modules: verified by Cargo tests after rustfmt,
 # never by a stale pre-rustfmt SHA256. Original Block 1 files remain frozen.
@@ -29,6 +29,16 @@ BLOCK2_OWNED = frozenset({
     'tests/bft_native_certified_process.rs',
     'tests/bft_native_multiheight_process.rs',
 })
+# Explicitly reviewed Identity 01–05 scope. The two consensus files and the
+# gate itself necessarily evolve; the original historical manifest is retained.
+# Every unchanged legacy file keeps its exact original SHA-256. New tests and
+# sources are gated by Cargo, rather than pre-rustfmt hashes.
+IDENTITY_OWNED = frozenset({
+    'src/block.rs', 'src/ledger.rs', 'tools/block1_release_gate.py',
+    'tests/identity_block01.rs', 'tests/identity_block02.rs',
+    'tests/identity_block03_05.rs', 'tools/identity_v1_reference.py',
+    'tools/identity_state_v1_reference.py', 'tools/identity_305_reference.py',
+})
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 
 
@@ -42,11 +52,11 @@ def required_paths(root: Path) -> set[str]:
                    'docs/THREAT_MODEL.md', 'docs/SPIDERBFT.md',
                    'docs/SPIDERBFT_PHASE2_DESIGN_V051.md',
                    'docs/SPIDERBFT_PHASE2_V052.md'})
-    for name in BLOCK2_OWNED:
+    for name in BLOCK2_OWNED | IDENTITY_OWNED:
         source = root / name
         if not source.is_file() or source.is_symlink():
             raise AssertionError(f'missing or unsafe Block 2 source: {name}')
-    return result - BLOCK2_OWNED
+    return result - BLOCK2_OWNED - IDENTITY_OWNED
 
 
 def verify(root: Path = ROOT) -> None:

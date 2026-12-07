@@ -69,6 +69,9 @@ pub struct Ledger {
     pub fee_pool_spd: u64,
     pub genesis_hash: String,
     pub blocks: Vec<Block>,
+    // Reconstructed from authenticated block history, never trusted from serialized Ledger.
+    #[serde(skip)]
+    identity_registry: Option<crate::identity::registry::IdentityRegistry>,
 }
 
 fn credit(acc: &mut Account, asset: &str, amount: u64) -> Result<(), LedgerError> {
@@ -161,14 +164,50 @@ impl Ledger {
         codec::push_str(&mut fingerprint, &genesis.chain_id);
         codec::push_u64(&mut fingerprint, genesis.timestamp_ms);
         codec::push_str(&mut fingerprint, &genesis_root);
+        let genesis_hash = codec::hex_hash(&fingerprint);
+        let identity_registry =
+            if genesis.chain_id == crate::identity::commitment::IDENTITY_CHAIN_ID {
+                Some(
+                    crate::identity::registry::IdentityRegistry::new(
+                        &genesis.chain_id,
+                        &genesis_hash,
+                        0,
+                    )
+                    .map_err(|_| LedgerError::BadGenesis)?,
+                )
+            } else {
+                None
+            };
         Ok(Self {
             chain_id: genesis.chain_id,
             assets,
             accounts: genesis.accounts,
             fee_pool_spd: 0,
-            genesis_hash: codec::hex_hash(&fingerprint),
+            genesis_hash,
+            identity_registry,
             blocks: Vec::new(),
         })
+    }
+
+    pub fn identity_registry(&self) -> Option<&crate::identity::registry::IdentityRegistry> {
+        self.identity_registry.as_ref()
+    }
+
+    fn check_identity_cache(&self) -> Result<(), LedgerError> {
+        match (
+            &self.identity_registry,
+            self.chain_id == crate::identity::commitment::IDENTITY_CHAIN_ID,
+        ) {
+            (Some(registry), true)
+                if registry.height() == self.height()
+                    && registry.chain_id() == self.chain_id
+                    && registry.genesis_hash() == self.genesis_hash =>
+            {
+                Ok(())
+            }
+            (None, false) => Ok(()),
+            _ => Err(LedgerError::InvalidBlock),
+        }
     }
 
     pub fn height(&self) -> u64 {
@@ -268,6 +307,16 @@ impl Ledger {
         txs: Vec<SignedTransfer>,
         timestamp_ms: u64,
     ) -> Result<Block, LedgerError> {
+        self.make_block_with_identity(txs, Vec::new(), timestamp_ms)
+    }
+
+    pub fn make_block_with_identity(
+        &self,
+        txs: Vec<SignedTransfer>,
+        operations: Vec<crate::identity::SignedOperation>,
+        timestamp_ms: u64,
+    ) -> Result<Block, LedgerError> {
+        self.check_identity_cache()?;
         if let Some(prev) = self.blocks.last() {
             if timestamp_ms < prev.timestamp_ms {
                 return Err(LedgerError::InvalidBlock);
@@ -281,7 +330,16 @@ impl Ledger {
         for tx in &txs {
             staged.apply_transfer_in_place(tx, height)?;
         }
+        let identity = match staged.identity_registry.as_mut() {
+            Some(registry) => Some(
+                crate::identity::commitment::IdentitySection::execute(registry, height, operations)
+                    .map_err(|_| LedgerError::InvalidBlock)?,
+            ),
+            None if operations.is_empty() => None,
+            None => return Err(LedgerError::InvalidBlock),
+        };
         let mut block = Block {
+            identity,
             height,
             prev_hash: self
                 .blocks
@@ -300,6 +358,7 @@ impl Ledger {
 
     /// Verify all transfers and roots independently before committing the block atomically.
     pub fn apply_block(&mut self, block: Block) -> Result<(), LedgerError> {
+        self.check_identity_cache()?;
         let expected_prev = self
             .blocks
             .last()
@@ -326,6 +385,13 @@ impl Ledger {
         }
         if staged.state_root() != block.state_root {
             return Err(LedgerError::InvalidBlock);
+        }
+        match (staged.identity_registry.as_mut(), &block.identity) {
+            (Some(registry), Some(section)) => section
+                .verify_and_apply(registry, block.height)
+                .map_err(|_| LedgerError::InvalidBlock)?,
+            (None, None) => {}
+            _ => return Err(LedgerError::InvalidBlock),
         }
         staged.blocks.push(block);
         *self = staged;

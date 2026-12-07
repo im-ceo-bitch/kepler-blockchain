@@ -45,6 +45,59 @@ fn answer(method: &str, path: &str, journal: &FinalityJournal) -> (u16, Value) {
             }),
         );
     }
+    if path == "/v1/identity/snapshot" {
+        let Some(registry) = journal.ledger.identity_registry() else {
+            return (404, json!({"error": "identity protocol inactive"}));
+        };
+        if registry.height() == 0 {
+            return (404, json!({"error": "no certified identity block yet"}));
+        }
+        return match registry
+            .snapshot_bytes()
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            Some(snapshot) => (
+                200,
+                json!({"height": registry.height(), "state_root": registry.state_root(), "snapshot": snapshot, "proof_required": true, "fee_spd": 0}),
+            ),
+            None => (500, json!({"error": "identity snapshot unavailable"})),
+        };
+    }
+    if let Some(raw) = path.strip_prefix("/v1/identity/evidence/") {
+        if journal.ledger.identity_registry().is_none() {
+            return (404, json!({"error": "identity protocol inactive"}));
+        }
+        let Ok(height) = raw.parse::<u64>() else {
+            return (400, json!({"error": "invalid evidence height"}));
+        };
+        return match journal.evidence_at(height) {
+            Ok(evidence) => (200, json!(evidence)),
+            Err(_) => (404, json!({"error": "certified evidence unavailable"})),
+        };
+    }
+    if let Some(id) = path.strip_prefix("/v1/identity/records/") {
+        let Some(registry) = journal.ledger.identity_registry() else {
+            return (404, json!({"error": "identity protocol inactive"}));
+        };
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return (400, json!({"error": "invalid identity ID"}));
+        }
+        return match registry.identity(id) {
+            Some(record) => (
+                200,
+                json!({"identity_id": id, "record": record, "height": registry.height(), "state_root": registry.state_root(), "proof_required": true, "fee_spd": 0}),
+            ),
+            None => (
+                404,
+                json!({"error": "identity not found", "proof_required": true}),
+            ),
+        };
+    }
     if path == "/v1/assets" {
         return (
             200,

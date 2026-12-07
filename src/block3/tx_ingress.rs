@@ -101,7 +101,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, &'static str> {
             json_type = true;
         }
     }
-    if method != "POST" || path != "/v1/transactions" {
+    if method != "POST" || !matches!(path, "/v1/transactions" | "/v1/identity/operations") {
         return Ok(Request {
             method: method.into(),
             path: path.into(),
@@ -134,10 +134,23 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, &'static str> {
 }
 
 fn process(request: Request, reactor: &mut Reactor, timestamp_ms: u64) -> (u16, Value) {
+    if request.method == "POST" && request.path == "/v1/identity/operations" {
+        let op = match crate::identity::SignedOperation::from_wire(&request.body) {
+            Ok(value) => value,
+            Err(_) => return (400, json!({"error": "invalid identity operation"})),
+        };
+        return match reactor.submit_identity(op, timestamp_ms) {
+            Ok(id) => (
+                202,
+                json!({"operation_id": id, "status": "queued_locally_not_finalized", "fee_spd": 0}),
+            ),
+            Err(error) => (422, json!({"error": error, "accepted": false})),
+        };
+    }
     if request.method != "POST" || request.path != "/v1/transactions" {
         return (
             405,
-            json!({"error": "only POST /v1/transactions supported"}),
+            json!({"error": "only POST /v1/transactions or /v1/identity/operations supported"}),
         );
     }
     let tx: SignedTransfer = match serde_json::from_slice(&request.body) {

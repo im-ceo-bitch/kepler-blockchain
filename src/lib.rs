@@ -43,3 +43,6 @@ pub mod certified_rpc;
 // Block 3: local, explicitly unfinalized transaction intake for the BFT reactor.
 #[path = "block3/tx_ingress.rs"]
 pub mod tx_ingress;
+
+// Identity Protocol 01–05: opt-in experimental network, no financial fees.
+pub mod identity;

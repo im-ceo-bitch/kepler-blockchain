@@ -1,0 +1,106 @@
+{
+  "warning": "Public test-only keys, never use in production",
+  "wallet_profile": "wallet-root-v1",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+  "identity_id": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+  "controller_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+  "cases": [
+    {
+      "name": "register",
+      "signing_bytes": "5350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e100000000000000000000000000000064000000000000009636a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e101197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+      "key_proof_bytes": "5350494445522f4944454e544954592f4b45592d50524f4f462f563100000000c35350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e100000000000000000000000000000064000000000000009636a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e101197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+      "operation_id": "73b84d48722663316e7990ffbead1c70ec8170fdb46ad39fd953444e37af711b",
+      "envelope": {
+        "payload": {
+          "version": 1,
+          "chain_id": "spider-devnet-1",
+          "genesis_hash": "abababababababababababababababababababababababababababababababab",
+          "identity_id": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "sequence": 0,
+          "valid_from": 100,
+          "valid_until": 150,
+          "author_key": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "operation": {
+            "kind": "identity_register",
+            "controller_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+          }
+        },
+        "signature": "3511fba28336804571f461429920300ffe3c01c158205ff4cd5c8bf4d753134f212f696c96feed7766a91629f618949601d49616502c6e471aa9a3d5e217110f",
+        "key_proof": "061b7f4608b05954ed04209b94b223e649d158c56470694fb9aa4efb51c54851a101af6ca6137caa8ae0075de8a0215b32645ab204325b3567deb1b94d559d02"
+      }
+    },
+    {
+      "name": "enroll",
+      "signing_bytes": "5350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1000000000000000100000000000000640000000000000096197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61024508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff03",
+      "key_proof_bytes": "5350494445522f4944454e544954592f4b45592d50524f4f462f563100000000c45350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1000000000000000100000000000000640000000000000096197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61024508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff03",
+      "operation_id": "52e8d8f7096dbd7408ba63f55e625077a13d76c0fe872b6f9a02226cb84c4711",
+      "envelope": {
+        "payload": {
+          "version": 1,
+          "chain_id": "spider-devnet-1",
+          "genesis_hash": "abababababababababababababababababababababababababababababababab",
+          "identity_id": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "sequence": 1,
+          "valid_from": 100,
+          "valid_until": 150,
+          "author_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+          "operation": {
+            "kind": "device_enroll",
+            "device_key": "4508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff",
+            "role": "os"
+          }
+        },
+        "signature": "0248fca67e6de69284f167682aab804ccf573278ed3ada47e8ba21ef25ebb19e5e5ba34be4b53c58c2c60896313aa54b101fd82b353947de01bf531bef3d4009",
+        "key_proof": "46f1dd3962963da566ca75439cfcb77a84f50e26ffeafee8ad3ad7a62a7e7ef5dce09cb0a5029c40a2842cab037c2ae8cb99af2cc83da323aebc0b4f2932950a"
+      }
+    },
+    {
+      "name": "revoke",
+      "signing_bytes": "5350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1000000000000000200000000000000640000000000000096197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61034508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff",
+      "key_proof_bytes": null,
+      "operation_id": "5f13d2b5174cc2133d371ae28c13bc663d44164048b4234e64f1e7a84d5b83fc",
+      "envelope": {
+        "payload": {
+          "version": 1,
+          "chain_id": "spider-devnet-1",
+          "genesis_hash": "abababababababababababababababababababababababababababababababab",
+          "identity_id": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "sequence": 2,
+          "valid_from": 100,
+          "valid_until": 150,
+          "author_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+          "operation": {
+            "kind": "device_revoke",
+            "device_key": "4508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff"
+          }
+        },
+        "signature": "4ebdac13e2c53fa83a408324d67724ece80fd099df5a7025d33b705cd38359374cfbfc2582c9ae8ce71e4f7fad22a632af808d637ff6f890b85f0bed55d0eb01",
+        "key_proof": null
+      }
+    },
+    {
+      "name": "rotate",
+      "signing_bytes": "5350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e100000000000000030000000000000064000000000000009636a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1049475c6cf0eda34057528d8694781ecc92ad639d7e2bd27761ed3ef74924beb07",
+      "key_proof_bytes": "5350494445522f4944454e544954592f4b45592d50524f4f462f563100000000c35350494445522f4944454e544954592f4f502f563100010000000f7370696465722d6465766e65742d31abababababababababababababababababababababababababababababababab36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e100000000000000030000000000000064000000000000009636a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1049475c6cf0eda34057528d8694781ecc92ad639d7e2bd27761ed3ef74924beb07",
+      "operation_id": "6a29f6e1d58fc36daa6a8eacd4842c0bbc023ce713bd102aa03ef227d2cab848",
+      "envelope": {
+        "payload": {
+          "version": 1,
+          "chain_id": "spider-devnet-1",
+          "genesis_hash": "abababababababababababababababababababababababababababababababab",
+          "identity_id": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "sequence": 3,
+          "valid_from": 100,
+          "valid_until": 150,
+          "author_key": "36a9900ad2acddb5903c2974e3656f042cc524e85b7830e4d8fb006ec19303e1",
+          "operation": {
+            "kind": "key_rotation",
+            "new_controller_key": "9475c6cf0eda34057528d8694781ecc92ad639d7e2bd27761ed3ef74924beb07"
+          }
+        },
+        "signature": "655fc4f2e3bb06b6926a2dd435be05acd9a0366208871349f39c6f4de80f07efad7e2fa357702b816296e957d4a4cc5d711aaef2caec5f85be4cb7e7b414b605",
+        "key_proof": "d9b7909ce6fb65205054ed5bb487d75f50ea8742bf6029bac0cb0ce17c655da54850f3282ab9bb2902ee901e4bb71b2562c690d25fff853a8b4ed0e83cbe490f"
+      }
+    }
+  ]
+}

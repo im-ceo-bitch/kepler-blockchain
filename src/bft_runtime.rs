@@ -59,11 +59,19 @@ struct TransferBatch {
     transfers: Vec<SignedTransfer>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityBatch {
+    kind: String,
+    operations: Vec<crate::identity::SignedOperation>,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Incoming {
     Consensus(Vec<Message>),
     Transfers(TransferBatch),
+    Identities(IdentityBatch),
 }
 
 /// Re-validate each signed transfer against this validator's candidate ledger.
@@ -272,6 +280,31 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
                             }
                         }
                     }
+                    Ok(Incoming::Identities(batch)) => {
+                        if batch.kind != "identity_operations_v1"
+                            || batch.operations.is_empty()
+                            || batch.operations.len() > TX_BATCH_LIMIT
+                        {
+                            rejected += 1;
+                            last_rejection = "invalid identity relay batch".into();
+                        } else {
+                            let timestamp = 1_800_000_000_000
+                                + reactor.height() * 1000
+                                + u64::from(reactor.round());
+                            for op in batch.operations {
+                                if reactor.pending_identity().contains(&op) {
+                                    continue;
+                                }
+                                match reactor.submit_identity(op, timestamp) {
+                                    Ok(_) => accepted += 1,
+                                    Err(reason) => {
+                                        rejected += 1;
+                                        last_rejection = reason;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(error) => {
                         malformed_frames += 1;
                         last_frame_error = error.to_string();
@@ -369,6 +402,18 @@ pub fn run(path: &str) -> Result<(), Box<dyn Error>> {
                     })?;
                     if bytes.len() > FRAME {
                         return Err("transfer relay frame too large".into());
+                    }
+                    frames.push(bytes);
+                }
+            }
+            if urgent_due {
+                for batch in reactor.pending_identity().chunks(TX_BATCH_LIMIT) {
+                    let bytes = serde_json::to_vec(&IdentityBatch {
+                        kind: "identity_operations_v1".into(),
+                        operations: batch.to_vec(),
+                    })?;
+                    if bytes.len() > FRAME {
+                        return Err("identity relay frame too large".into());
                     }
                     frames.push(bytes);
                 }
@@ -492,7 +537,7 @@ mod block3_relay_wire_tests {
         let incoming: Incoming = serde_json::from_slice(&bytes).unwrap();
         match incoming {
             Incoming::Transfers(actual) => assert_eq!(actual.kind, "signed_transfers_v1"),
-            Incoming::Consensus(_) => panic!("transfer frame parsed as consensus"),
+            _ => panic!("transfer frame parsed as another type"),
         }
         // The legacy signed-consensus array remains valid on the wire.
         let legacy: Incoming = serde_json::from_slice(b"[]").unwrap();

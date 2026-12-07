@@ -29,10 +29,21 @@ pub struct FinalityEvidence {
 impl FinalityEvidence {
     /// Independently authenticate all signatures and execute the proposal.
     pub fn verify(&self, set: &ValidatorSet, ledger: &Ledger) -> Result<Ledger, String> {
-        set.ensure_valid().map_err(|e| e.to_string())?;
+        self.verify_certificate(set)?;
         self.proposal
             .verify_candidate(set, ledger)
             .map_err(|e| e.to_string())?;
+        let mut next = ledger.clone();
+        next.apply_block(self.proposal.block.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    /// Verify the signed proposal and quorum evidence without executing state.
+    /// Clients must pin the validator set and enforce chain continuity.
+    pub fn verify_certificate(&self, set: &ValidatorSet) -> Result<(), String> {
+        set.ensure_valid().map_err(|e| e.to_string())?;
+        self.proposal.verify(set).map_err(|e| e.to_string())?;
         let height = self.proposal.height;
         let round = self.proposal.round;
         // A higher-round proposal cannot be marked certified without
@@ -53,10 +64,7 @@ impl FinalityEvidence {
         self.precommits
             .verify(set, height, round, VoteStep::Precommit, &target)
             .map_err(|e| e.to_string())?;
-        let mut next = ledger.clone();
-        next.apply_block(self.proposal.block.clone())
-            .map_err(|e| e.to_string())?;
-        Ok(next)
+        Ok(())
     }
 }
 
@@ -584,6 +592,7 @@ pub mod certified_node {
     pub struct CertifiedNode {
         pub journal: FinalityJournal,
         pending: Vec<SignedTransfer>,
+        pending_identity: Vec<crate::identity::SignedOperation>,
     }
 
     impl CertifiedNode {
@@ -595,6 +604,7 @@ pub mod certified_node {
             Ok(Self {
                 journal: FinalityJournal::open(root, genesis, validators)?,
                 pending: Vec::new(),
+                pending_identity: Vec::new(),
             })
         }
 
@@ -625,9 +635,57 @@ pub mod certified_node {
             proposed.push(tx);
             self.journal
                 .ledger
-                .make_block(proposed.clone(), timestamp_ms)
+                .make_block_with_identity(
+                    proposed.clone(),
+                    self.pending_identity.clone(),
+                    timestamp_ms,
+                )
                 .map_err(|e| e.to_string())?;
             self.pending = proposed;
+            Ok(id)
+        }
+
+        pub fn pending_identity(&self) -> &[crate::identity::SignedOperation] {
+            &self.pending_identity
+        }
+
+        /// Independent bounded, unfinalized identity queue; never debits SPD.
+        pub fn submit_identity(
+            &mut self,
+            op: crate::identity::SignedOperation,
+            timestamp_ms: u64,
+        ) -> Result<String, String> {
+            if self.pending_identity.len() >= crate::identity::registry::MAX_OPERATIONS_PER_HEIGHT {
+                return Err("identity queue full".into());
+            }
+            // Admission only, not a new consensus rule. Leave room for recovery,
+            // revocations and device enrollment even during registration bursts.
+            const MAX_PENDING_REGISTRATIONS: usize = 8;
+            use crate::identity::Operation;
+            if matches!(&op.payload.operation, Operation::IdentityRegister { .. })
+                && self
+                    .pending_identity
+                    .iter()
+                    .filter(|old| {
+                        matches!(&old.payload.operation, Operation::IdentityRegister { .. })
+                    })
+                    .count()
+                    >= MAX_PENDING_REGISTRATIONS
+            {
+                return Err(
+                    "identity registration admission limit; retry after certified block".into(),
+                );
+            }
+            let id = op
+                .operation_id()
+                .map_err(|e| format!("invalid identity operation: {e:?}"))?;
+            let mut proposed = self.pending_identity.clone();
+            proposed.push(op);
+            self.journal
+                .ledger
+                .make_block_with_identity(self.pending.clone(), proposed.clone(), timestamp_ms)
+                .map_err(|e| e.to_string())?;
+            self.pending_identity = proposed;
             Ok(id)
         }
 
@@ -636,7 +694,11 @@ pub mod certified_node {
         pub fn candidate(&self, timestamp_ms: u64) -> Result<Block, String> {
             self.journal
                 .ledger
-                .make_block(self.pending.clone(), timestamp_ms)
+                .make_block_with_identity(
+                    self.pending.clone(),
+                    self.pending_identity.clone(),
+                    timestamp_ms,
+                )
                 .map_err(|e| e.to_string())
         }
 
@@ -645,6 +707,7 @@ pub mod certified_node {
             // Remove any old pending transfers: imported block may have replaced
             // the candidate and every queue element must be revalidated.
             self.pending.clear();
+            self.pending_identity.clear();
             Ok(self.height())
         }
     }

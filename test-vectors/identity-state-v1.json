@@ -1,0 +1,17 @@
+{
+  "description": "Independent SHA-256 state commitments; empty anchor then register/enroll/revoke/rotate",
+  "heights": [
+    124,
+    125,
+    126,
+    127,
+    128
+  ],
+  "roots": [
+    "40b818453d2fc8098822a663c8b56ac0ccbd1d31d6fc33385d6e03c9d3fdeb18",
+    "45069a2915fe59ba3f78ac9a79e6a8fcc1f3efa0ebf17c907498662dd674bbe9",
+    "7c24f299436d52fcb1707e766e9ec8def152d92673d1b3a2684e3b784534151a",
+    "4ab2c20a346cfd702df6576a16a2c7c758dfaaf9e5c6b4bc6bc4d8b4d44e33bb",
+    "100606f85b8d90dddcad335eb061ed33dc519173194508ec27cc3204f7c367cd"
+  ]
+}

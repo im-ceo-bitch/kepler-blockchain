@@ -10,6 +10,8 @@ pub struct Block {
     pub transactions_root: String,
     pub state_root: String,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::identity::commitment::IdentitySection>,
 }
 
 /// Merkle tree of TX IDs with domain-separated leaves/parents; duplicate last odd node.
@@ -42,12 +44,20 @@ pub fn transaction_root(transactions: &[SignedTransfer]) -> String {
 
 impl Block {
     pub fn calculate_hash(&self) -> String {
-        let mut b = b"SPIDER/BLOCK/V1\0".to_vec();
+        let mut b = if self.identity.is_some() {
+            b"SPIDER/BLOCK/V2\0".to_vec()
+        } else {
+            b"SPIDER/BLOCK/V1\0".to_vec()
+        };
         codec::push_u64(&mut b, self.height);
         codec::push_str(&mut b, &self.prev_hash);
         codec::push_u64(&mut b, self.timestamp_ms);
         codec::push_str(&mut b, &self.transactions_root);
         codec::push_str(&mut b, &self.state_root);
+        if let Some(section) = &self.identity {
+            codec::push_str(&mut b, &section.operations_root);
+            codec::push_str(&mut b, &section.state_root);
+        }
         codec::hex_hash(&b)
     }
 }
