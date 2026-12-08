@@ -676,6 +676,17 @@ pub mod certified_node {
                     "identity registration admission limit; retry after certified block".into(),
                 );
             }
+            const MAX_PENDING_NAME_CLAIMS: usize = 8;
+            if matches!(&op.payload.operation, Operation::NameClaim { .. })
+                && self
+                    .pending_identity
+                    .iter()
+                    .filter(|old| matches!(&old.payload.operation, Operation::NameClaim { .. }))
+                    .count()
+                    >= MAX_PENDING_NAME_CLAIMS
+            {
+                return Err("name claim admission limit; retry after certified block".into());
+            }
             let id = op
                 .operation_id()
                 .map_err(|e| format!("invalid identity operation: {e:?}"))?;

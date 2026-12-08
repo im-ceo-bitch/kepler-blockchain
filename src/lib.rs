@@ -46,3 +46,6 @@ pub mod tx_ingress;
 
 // Identity Protocol 01–05: opt-in experimental network, no financial fees.
 pub mod identity;
+
+// Messenger Block 02: portable, pinned SpiderBFT light verifier.
+pub mod light_node;

@@ -31,6 +31,8 @@ pub enum Error {
     NotRegistered,
     Context,
     KeyReuse,
+    InvalidName,
+    NamesInactive,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +72,9 @@ pub enum Operation {
     RecoveryReset {
         new_controller_key: String,
     },
+    NameClaim {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,7 +99,7 @@ pub struct SignedOperation {
     pub payload: Payload,
     pub signature: String,
     /// New controller/device possession proof. Required for register/enroll/rotation;
-    /// must be absent (or JSON null) on revoke.
+    /// must be absent (or JSON null) on revoke and name claim.
     pub key_proof: Option<String>,
 }
 
@@ -200,6 +205,14 @@ impl Payload {
                 codec::push_u8(&mut out, 5);
                 out.extend_from_slice(&key(new_controller_key)?);
             }
+            Operation::NameClaim { name } => {
+                if self.chain_id != commitment::NAME_CHAIN_ID {
+                    return Err(Error::NamesInactive);
+                }
+                names::validate_name(name)?;
+                codec::push_u8(&mut out, 6);
+                codec::push_str(&mut out, name);
+            }
         }
         Ok(out)
     }
@@ -207,7 +220,10 @@ impl Payload {
     /// New key possession is bound to exactly the same network, operation and sequence,
     /// using a distinct domain so it cannot serve as an author signature.
     pub fn key_proof_bytes(&self) -> Result<Vec<u8>, Error> {
-        if matches!(&self.operation, Operation::DeviceRevoke { .. }) {
+        if matches!(
+            &self.operation,
+            Operation::DeviceRevoke { .. } | Operation::NameClaim { .. }
+        ) {
             return Err(Error::Proof);
         }
         let mut out = PROOF_DOMAIN.to_vec();
@@ -231,7 +247,7 @@ impl SignedOperation {
             Operation::DeviceEnroll { device_key, .. } => Some(device_key),
             Operation::KeyRotation { new_controller_key }
             | Operation::RecoveryReset { new_controller_key } => Some(new_controller_key),
-            Operation::DeviceRevoke { .. } => None,
+            Operation::DeviceRevoke { .. } | Operation::NameClaim { .. } => None,
         }
     }
 
@@ -317,6 +333,11 @@ impl SignedOperation {
                             return Err(Error::KeyReuse);
                         }
                     }
+                    Operation::NameClaim { .. } => {
+                        if p.author_key != p.identity_id && p.author_key != state.controller_key {
+                            return Err(Error::Authority);
+                        }
+                    }
                     Operation::IdentityRegister { .. } => unreachable!(),
                 }
             }
@@ -352,3 +373,5 @@ pub mod commitment;
 pub mod device;
 /// Certificate-following client and authenticated snapshots (Block 05).
 pub mod light;
+/// Fee-free public name service on an explicit experimental chain.
+pub mod names;

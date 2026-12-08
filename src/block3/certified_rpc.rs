@@ -319,6 +319,35 @@ fn read_http(stream: &mut TcpStream) -> Result<(String, String), String> {
     Ok((method.into(), path.into()))
 }
 
+// Proof export is served only by the standalone certified read service.
+// Keep full financial snapshot work out of the validator's BFT polling loop.
+fn standalone_answer(method: &str, path: &str, journal: &FinalityJournal) -> (u16, Value) {
+    if method == "GET" {
+        if let Some(raw) = path.strip_prefix("/v1/light/evidence/") {
+            let Ok(height) = raw.parse::<u64>() else {
+                return (400, json!({"error": "invalid evidence height"}));
+            };
+            return match journal.evidence_at(height) {
+                Ok(evidence) => (200, json!(evidence)),
+                Err(_) => (404, json!({"error": "certified evidence unavailable"})),
+            };
+        }
+        if path == "/v1/light/balances/snapshot" {
+            return match crate::light_node::BalanceSnapshot::from_ledger(&journal.ledger)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            {
+                Some(snapshot) => (200, json!({"snapshot": snapshot, "proof_required": true})),
+                None => (
+                    404,
+                    json!({"error": "bounded certified financial snapshot unavailable"}),
+                ),
+            };
+        }
+    }
+    answer(method, path, journal)
+}
+
 fn handle(stream: &mut TcpStream, journal: &SharedJournal) -> Result<(), String> {
     stream
         .set_read_timeout(Some(TIMEOUT))
@@ -331,7 +360,7 @@ fn handle(stream: &mut TcpStream, journal: &SharedJournal) -> Result<(), String>
             let state = journal
                 .lock()
                 .map_err(|_| "certified journal mutex poisoned")?;
-            answer(&method, &path, &state)
+            standalone_answer(&method, &path, &state)
         }
         Err(error) => (400, json!({"error": error})),
     };
@@ -545,6 +574,19 @@ mod tests {
             json!(500)
         );
         assert_eq!(answer("GET", "/v1/blocks/1", &journal).0, 404);
+        assert_eq!(
+            standalone_answer("GET", "/v1/light/evidence/1", &journal).0,
+            404
+        );
+        assert_eq!(
+            standalone_answer("GET", "/v1/light/balances/snapshot", &journal).0,
+            404
+        );
+        assert_eq!(
+            standalone_answer("POST", "/v1/light/evidence/1", &journal).0,
+            405
+        );
+        assert_eq!(answer("GET", "/v1/light/evidence/1", &journal).0, 404);
         assert_eq!(answer("POST", "/v1/transactions", &journal).0, 405);
         let (history_code, history) = answer(
             "GET",

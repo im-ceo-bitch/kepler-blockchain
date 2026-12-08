@@ -39,6 +39,17 @@ IDENTITY_OWNED = frozenset({
     'tests/identity_block03_05.rs', 'tools/identity_v1_reference.py',
     'tools/identity_state_v1_reference.py', 'tools/identity_305_reference.py',
 })
+# Messenger Blocks 02–03: reviewed Rust sources are formatted and tested by
+# the installer. Freeze their independent fixtures and generators instead.
+# Do not recalculate or drop any historical baseline digest.
+MESSENGER_RUST_OWNED = frozenset({
+    'src/light_node.rs',
+    'tests/messenger_light_node.rs', 'tests/messenger_names.rs',
+})
+MESSENGER_FIXTURES = frozenset({
+    'tools/messenger_light_fixture.py', 'tools/messenger_names_fixture.py',
+    'test-vectors/messenger-light-v1.json', 'test-vectors/messenger-names-v1.json',
+})
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 
 
@@ -52,11 +63,12 @@ def required_paths(root: Path) -> set[str]:
                    'docs/THREAT_MODEL.md', 'docs/SPIDERBFT.md',
                    'docs/SPIDERBFT_PHASE2_DESIGN_V051.md',
                    'docs/SPIDERBFT_PHASE2_V052.md'})
-    for name in BLOCK2_OWNED | IDENTITY_OWNED:
+    result.update(MESSENGER_FIXTURES)
+    for name in BLOCK2_OWNED | IDENTITY_OWNED | MESSENGER_RUST_OWNED:
         source = root / name
         if not source.is_file() or source.is_symlink():
-            raise AssertionError(f'missing or unsafe Block 2 source: {name}')
-    return result - BLOCK2_OWNED - IDENTITY_OWNED
+            raise AssertionError(f'missing or unsafe reviewed source: {name}')
+    return result - BLOCK2_OWNED - IDENTITY_OWNED - MESSENGER_RUST_OWNED
 
 
 def verify(root: Path = ROOT) -> None:

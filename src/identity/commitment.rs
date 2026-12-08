@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 /// Intentionally opt-in on a fresh experimental chain. Existing devnet cannot
 /// activate via an untrusted block flag. A coordinated migration is a separate task.
 pub const IDENTITY_CHAIN_ID: &str = "spider-identity-devnet-1";
+/// New genesis only: old identity and financial devnets retain their wire commitments.
+pub const NAME_CHAIN_ID: &str = "spider-names-devnet-1";
+pub fn identity_enabled(chain: &str) -> bool {
+    matches!(chain, IDENTITY_CHAIN_ID | NAME_CHAIN_ID)
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySection {

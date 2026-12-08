@@ -1,6 +1,10 @@
 //! Block 02: deterministic, fee-free identity state machine and authenticated snapshots.
 //! The state machine has no financial ledger, RPC or authentication dependencies.
 use super::{
+    commitment::NAME_CHAIN_ID,
+    names::{self, NameMatch, NameRecord, MAX_NAMES_PER_ID, MAX_SEARCH_RESULTS, RENAME_INTERVAL},
+};
+use super::{
     exact_hex, key, valid_chain, DeviceRole, Error as ProtocolError, Operation, RegistryView,
     SignedOperation, VerifyContext, MAX_WIRE_BYTES, VERSION,
 };
@@ -31,6 +35,8 @@ pub enum RegistryError {
     DeviceRevoked,
     InvalidSnapshot,
     SnapshotMismatch,
+    NameUnavailable,
+    RenameCooldown,
 }
 impl From<ProtocolError> for RegistryError {
     fn from(error: ProtocolError) -> Self {
@@ -76,6 +82,8 @@ struct State {
     genesis_hash: String,
     height: u64,
     identities: BTreeMap<String, IdentityRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    names: BTreeMap<String, NameRecord>,
 }
 
 /// Do not derive Deserialize on the public registry: snapshot loading requires a trusted root.
@@ -118,6 +126,7 @@ impl IdentityRegistry {
                 genesis_hash: genesis_hash.to_owned(),
                 height: anchor,
                 identities: BTreeMap::new(),
+                names: BTreeMap::new(),
             },
         })
     }
@@ -146,11 +155,83 @@ impl IdentityRegistry {
             .filter(|d| d.is_active())
     }
 
+    pub fn resolve_name(&self, query: &str) -> Result<Option<NameRecord>, RegistryError> {
+        if self.chain_id() != NAME_CHAIN_ID {
+            return Err(ProtocolError::NamesInactive.into());
+        }
+        let name = names::normalize(query)?;
+        Ok(self
+            .state
+            .names
+            .get(&name)
+            .filter(|r| r.is_active())
+            .cloned())
+    }
+    /// Local preflight at the next height, not a reservation or guarantee of inclusion.
+    pub fn check_name_claim(
+        &self,
+        identity_id: &str,
+        name: &str,
+        height: u64,
+    ) -> Result<(), RegistryError> {
+        if self.chain_id() != NAME_CHAIN_ID {
+            return Err(ProtocolError::NamesInactive.into());
+        }
+        names::validate_name(name)?;
+        if self.identity(identity_id).is_none() {
+            return Err(ProtocolError::NotRegistered.into());
+        }
+        if self.state.names.contains_key(name) {
+            return Err(RegistryError::NameUnavailable);
+        }
+        let count = self
+            .state
+            .names
+            .values()
+            .filter(|r| r.identity_id == identity_id)
+            .count();
+        if count >= MAX_NAMES_PER_ID {
+            return Err(RegistryError::Limit);
+        }
+        if self.state.names.values().any(|r| {
+            r.identity_id == identity_id
+                && r.is_active()
+                && height.saturating_sub(r.claimed_at) < RENAME_INTERVAL
+        }) {
+            return Err(RegistryError::RenameCooldown);
+        }
+        Ok(())
+    }
+    pub fn search_names(&self, query: &str, limit: usize) -> Result<Vec<NameMatch>, RegistryError> {
+        if self.chain_id() != NAME_CHAIN_ID {
+            return Err(ProtocolError::NamesInactive.into());
+        }
+        if limit == 0 || limit > MAX_SEARCH_RESULTS {
+            return Err(RegistryError::Limit);
+        }
+        let prefix = names::normalize_prefix(query)?;
+        Ok(self
+            .state
+            .names
+            .range(prefix.clone()..)
+            .take_while(|(name, _)| name.starts_with(&prefix))
+            .filter(|(_, record)| record.is_active())
+            .take(limit)
+            .map(|(name, record)| NameMatch {
+                name: format!("{name}.spyder"),
+                record: record.clone(),
+            })
+            .collect())
+    }
     /// Canonical full-state commitment (not a Merkle proof). Ordered maps and sets
     /// are sorted by lowercase ASCII hex. Includes network, version and height.
     pub fn state_root(&self) -> String {
         let s = &self.state;
-        let mut out = STATE_DOMAIN.to_vec();
+        let mut out = if s.chain_id == NAME_CHAIN_ID {
+            b"SPIDER/IDENTITY/STATE/NAMES/V1\0".to_vec()
+        } else {
+            STATE_DOMAIN.to_vec()
+        };
         codec::push_u8(&mut out, s.version);
         codec::push_str(&mut out, &s.chain_id);
         codec::push_str(&mut out, &s.genesis_hash);
@@ -174,6 +255,21 @@ impl IdentityRegistry {
                     Some(height) => {
                         codec::push_u8(&mut out, 1);
                         codec::push_u64(&mut out, height);
+                    }
+                    None => codec::push_u8(&mut out, 0),
+                }
+            }
+        }
+        if s.chain_id == NAME_CHAIN_ID {
+            codec::push_u64(&mut out, s.names.len() as u64);
+            for (name, record) in &s.names {
+                codec::push_str(&mut out, name);
+                codec::push_str(&mut out, &record.identity_id);
+                codec::push_u64(&mut out, record.claimed_at);
+                match record.retired_at {
+                    Some(h) => {
+                        codec::push_u8(&mut out, 1);
+                        codec::push_u64(&mut out, h);
                     }
                     None => codec::push_u8(&mut out, 0),
                 }
@@ -270,13 +366,45 @@ impl IdentityRegistry {
             );
             return Ok(());
         }
+        // Name claims consume the same identity sequence as device changes.
+        // Mutate only the staged registry, with no financial transaction.
+        if let Operation::NameClaim { name } = &p.operation {
+            self.check_name_claim(&p.identity_id, name, height)?;
+            let previous = self
+                .state
+                .names
+                .iter()
+                .find(|(_, r)| r.identity_id == p.identity_id && r.is_active())
+                .map(|(n, _)| n.clone());
+            if let Some(old) = previous {
+                self.state
+                    .names
+                    .get_mut(&old)
+                    .ok_or(RegistryError::InvalidSnapshot)?
+                    .retired_at = Some(height);
+            }
+            self.state.names.insert(
+                name.clone(),
+                NameRecord {
+                    identity_id: p.identity_id.clone(),
+                    claimed_at: height,
+                    retired_at: None,
+                },
+            );
+            self.state
+                .identities
+                .get_mut(&p.identity_id)
+                .ok_or(ProtocolError::NotRegistered)?
+                .next_sequence = next;
+            return Ok(());
+        }
         let record = self
             .state
             .identities
             .get_mut(&p.identity_id)
             .ok_or(ProtocolError::NotRegistered)?;
         match &p.operation {
-            Operation::IdentityRegister { .. } => unreachable!(),
+            Operation::IdentityRegister { .. } | Operation::NameClaim { .. } => unreachable!(),
             Operation::DeviceEnroll { device_key, role } => {
                 if record.devices.len() >= MAX_DEVICES_PER_ID {
                     return Err(RegistryError::Limit);
@@ -330,6 +458,42 @@ impl IdentityRegistry {
         if self.len() > MAX_IDENTITIES {
             return Err(RegistryError::Limit);
         }
+        if (s.chain_id != NAME_CHAIN_ID && !s.names.is_empty())
+            || s.names.len() > MAX_IDENTITIES * MAX_NAMES_PER_ID
+        {
+            return Err(RegistryError::InvalidSnapshot);
+        }
+        let mut names_by_id: BTreeMap<&str, Vec<&NameRecord>> = BTreeMap::new();
+        for (name, entry) in &s.names {
+            names::validate_name(name)?;
+            let owner = s
+                .identities
+                .get(&entry.identity_id)
+                .ok_or(RegistryError::InvalidSnapshot)?;
+            if entry.claimed_at < owner.registered_at || entry.claimed_at > s.height {
+                return Err(RegistryError::InvalidSnapshot);
+            }
+            names_by_id
+                .entry(entry.identity_id.as_str())
+                .or_default()
+                .push(entry);
+        }
+        for entries in names_by_id.values_mut() {
+            if entries.len() > MAX_NAMES_PER_ID {
+                return Err(RegistryError::Limit);
+            }
+            entries.sort_by_key(|r| r.claimed_at);
+            for pair in entries.windows(2) {
+                if pair[0].retired_at != Some(pair[1].claimed_at)
+                    || pair[1].claimed_at.saturating_sub(pair[0].claimed_at) < RENAME_INTERVAL
+                {
+                    return Err(RegistryError::InvalidSnapshot);
+                }
+            }
+            if entries.last().is_some_and(|r| !r.is_active()) {
+                return Err(RegistryError::InvalidSnapshot);
+            }
+        }
         for (id, record) in &s.identities {
             key(id)?;
             key(&record.controller_key)?;
@@ -344,7 +508,9 @@ impl IdentityRegistry {
             for old in &record.retired_controllers {
                 key(old)?;
             }
-            let mut expected_sequence = 1 + record.retired_controllers.len() as u64;
+            let mut expected_sequence = 1
+                + record.retired_controllers.len() as u64
+                + names_by_id.get(id.as_str()).map_or(0, |v| v.len() as u64);
             for (device, info) in &record.devices {
                 key(device)?;
                 if info.enrolled_at < record.registered_at || info.enrolled_at > s.height {

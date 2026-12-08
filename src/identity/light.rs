@@ -2,7 +2,7 @@
 //! Research only: the existing BFT protocol is not formally proven live/safe.
 //! A full canonical registry snapshot is authenticated, not a compact Merkle proof.
 use super::{
-    commitment::{operations_root, IDENTITY_CHAIN_ID},
+    commitment::{identity_enabled, operations_root},
     registry::{IdentityRegistry, MAX_SNAPSHOT_BYTES},
 };
 use crate::{consensus::ValidatorSet, finality_gate::FinalityEvidence};
@@ -25,7 +25,7 @@ impl LightClient {
         pinned_set_hash: &str,
     ) -> Result<Self, String> {
         set.ensure_valid().map_err(|e| e.to_string())?;
-        if set.chain_id != IDENTITY_CHAIN_ID
+        if !identity_enabled(&set.chain_id)
             || set.genesis_hash != pinned_genesis
             || set.hash() != pinned_set_hash
         {

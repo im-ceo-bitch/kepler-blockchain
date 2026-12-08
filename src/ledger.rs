@@ -92,7 +92,7 @@ fn debit(acc: &mut Account, asset: &str, amount: u64) -> Result<(), LedgerError>
     Ok(())
 }
 
-fn state_root(
+pub(crate) fn state_root(
     assets: &BTreeMap<String, Asset>,
     accounts: &BTreeMap<String, Account>,
     fee_pool: u64,
@@ -165,19 +165,19 @@ impl Ledger {
         codec::push_u64(&mut fingerprint, genesis.timestamp_ms);
         codec::push_str(&mut fingerprint, &genesis_root);
         let genesis_hash = codec::hex_hash(&fingerprint);
-        let identity_registry =
-            if genesis.chain_id == crate::identity::commitment::IDENTITY_CHAIN_ID {
-                Some(
-                    crate::identity::registry::IdentityRegistry::new(
-                        &genesis.chain_id,
-                        &genesis_hash,
-                        0,
-                    )
-                    .map_err(|_| LedgerError::BadGenesis)?,
+        let identity_registry = if crate::identity::commitment::identity_enabled(&genesis.chain_id)
+        {
+            Some(
+                crate::identity::registry::IdentityRegistry::new(
+                    &genesis.chain_id,
+                    &genesis_hash,
+                    0,
                 )
-            } else {
-                None
-            };
+                .map_err(|_| LedgerError::BadGenesis)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             chain_id: genesis.chain_id,
             assets,
@@ -196,7 +196,7 @@ impl Ledger {
     fn check_identity_cache(&self) -> Result<(), LedgerError> {
         match (
             &self.identity_registry,
-            self.chain_id == crate::identity::commitment::IDENTITY_CHAIN_ID,
+            crate::identity::commitment::identity_enabled(&self.chain_id),
         ) {
             (Some(registry), true)
                 if registry.height() == self.height()

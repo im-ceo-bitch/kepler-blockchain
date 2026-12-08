@@ -1,0 +1,23 @@
+{
+  "envelope": {
+    "payload": {
+      "version": 1,
+      "chain_id": "spider-names-devnet-1",
+      "genesis_hash": "abababababababababababababababababababababababababababababababab",
+      "identity_id": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "sequence": 1,
+      "valid_from": 2,
+      "valid_until": 12,
+      "author_key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "operation": {
+        "kind": "name_claim",
+        "name": "asis"
+      }
+    },
+    "signature": "0c86ad69386d97b1e3ea8abca5eb9f1f9a37ba694d46c3c5877a883486bcd98b3d8ad27354dad033cf731fb3560f0694eb807e5ebe591ed5eb1de301f654670b",
+    "key_proof": null
+  },
+  "signing_bytes_hex": "5350494445522f4944454e544954592f4f502f56310001000000157370696465722d6e616d65732d6465766e65742d31abababababababababababababababababababababababababababababababab8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c00000000000000010000000000000002000000000000000c8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394060000000461736973",
+  "snapshot": "{\"version\":1,\"chain_id\":\"spider-names-devnet-1\",\"genesis_hash\":\"abababababababababababababababababababababababababababababababab\",\"height\":2,\"identities\":{\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\":{\"controller_key\":\"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\",\"next_sequence\":2,\"registered_at\":1,\"retired_controllers\":[],\"devices\":{}}},\"names\":{\"asis\":{\"identity_id\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"claimed_at\":2,\"retired_at\":null}}}",
+  "state_root": "618e971b5a57ec57a9c60614378c5ef3ea4b867e1ea4a61251aa58fe2c55e46c"
+}
