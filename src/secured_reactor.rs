@@ -594,6 +594,88 @@ impl SecuredReactor {
     }
 }
 
+/// Monotonic local timer for the conservative V2 rehearsal protocol.
+/// It cannot authorize a lock transfer or a timeout after a block prevote.
+/// A restart starts a fresh timer; the Safe Signer retains every reservation.
+pub struct SecuredPacemaker {
+    slot: Option<(u64, u32)>,
+    since: std::time::Instant,
+    delay: std::time::Duration,
+}
+
+#[derive(Debug)]
+pub enum PacemakerEvent {
+    Waiting,
+    BlockedByVote,
+    RoundLimit,
+    Timeout(SignedTimeout),
+}
+
+impl SecuredPacemaker {
+    pub fn new(delay: std::time::Duration, now: std::time::Instant) -> Result<Self, String> {
+        if delay < std::time::Duration::from_millis(100)
+            || delay > std::time::Duration::from_secs(60)
+        {
+            return Err("invalid rehearsal pacemaker delay".into());
+        }
+        Ok(Self {
+            slot: None,
+            since: now,
+            delay,
+        })
+    }
+
+    /// Poll on the owning reactor thread. Repeated timeout delivery is safe:
+    /// the signer re-emits the already durable NIL/timeout promise. A timer
+    /// alone never advances a round; enter_round still requires signed proof.
+    pub fn poll(
+        &mut self,
+        reactor: &mut SecuredReactor,
+        now: std::time::Instant,
+        trusted_max_ms: u64,
+    ) -> Result<PacemakerEvent, String> {
+        reactor.healthy()?;
+        let height = reactor.next_height()?;
+        let round = reactor.current_round()?;
+        if self.slot != Some((height, round)) {
+            self.slot = Some((height, round));
+            self.since = now;
+        }
+        let elapsed = now
+            .checked_duration_since(self.since)
+            .ok_or("pacemaker clock regressed")?;
+        if round >= MAX_SECURED_ROUND {
+            return Ok(PacemakerEvent::RoundLimit);
+        }
+        if elapsed < self.delay {
+            return Ok(PacemakerEvent::Waiting);
+        }
+        if reactor.signer.locked_value(height).map_err(err)?.is_some() {
+            return Ok(PacemakerEvent::BlockedByVote);
+        }
+        if reactor
+            .signer
+            .has_secured_reservation(height, round)
+            .map_err(err)?
+        {
+            // Authenticate the existing reservation against the actual stored
+            // candidate, rather than guessing its block hash on recovery.
+            let hash = reactor
+                .active_candidate(trusted_max_ms)?
+                .map(|candidate| candidate.proposal.block.hash)
+                .unwrap_or_else(|| "00".repeat(32));
+            if !reactor
+                .signer
+                .secured_nil_reserved(height, round, &hash)
+                .map_err(err)?
+            {
+                return Ok(PacemakerEvent::BlockedByVote);
+            }
+        }
+        reactor.timeout(round).map(PacemakerEvent::Timeout)
+    }
+}
+
 /// Block 12: bounded round coordinator and local TCP adapter (legacy module name). All signed
 /// objects are verified again by the receiving reactor. A TCP peer is NOT an
 /// authenticated validator identity; never expose this harness to other users.

@@ -1005,4 +1005,332 @@ mod tests {
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
+
+    // Block 15: fixed disposable keys, separate processes and private directories.
+    // These are tests, not a daemon or an interface for production keys.
+    fn block15_fixture() -> (crate::secured_replay::SecuredReplay, Vec<[u8; 32]>) {
+        use crate::secured_replay::SecuredReplay;
+        use crate::security_rehearsal::DraftPolicy;
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let policy = DraftPolicy {
+            minimum_bond: 100_000,
+            unbond_blocks: 3,
+            slash_bps: 2500,
+            treasury_threshold: 2,
+            treasury_signers: (21..24)
+                .map(|i| hex::encode(key(i).verifying_key().to_bytes()))
+                .collect(),
+        };
+        let genesis = SecuredReplay::new(
+            legacy,
+            START,
+            roles,
+            &set,
+            b"block15 disposable process fixture",
+            policy,
+        )
+        .unwrap();
+        let seeds = genesis
+            .validator_set()
+            .members
+            .iter()
+            .map(|v| keys[&v.public_key].to_bytes())
+            .collect();
+        (genesis, seeds)
+    }
+
+    #[test]
+    fn block15_process_worker() {
+        use crate::secured_reactor::{
+            round_zero, PacemakerEvent, SecuredPacemaker, SecuredReactor,
+        };
+        use std::{
+            fs,
+            net::TcpListener,
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+        let Some(path) = std::env::var_os("SPIDER_BLOCK15_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(path);
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("spider-block15-"));
+        let index: usize = std::env::var("SPIDER_BLOCK15_TEST_INDEX")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(index < 4 && index != 1);
+        let (genesis, seeds) = block15_fixture();
+        let path = root.join(format!("node-{index}"));
+        let key = SigningKey::from_bytes(&seeds[index]);
+        let bound = START + 3000;
+        let mut node = if path.exists() {
+            let pin: ReplayCheckpoint =
+                serde_json::from_slice(&fs::read(root.join(format!("pin-{index}"))).unwrap())
+                    .unwrap();
+            SecuredReactor::open(&path, genesis, key, bound, &pin).unwrap()
+        } else {
+            SecuredReactor::initialize(&path, genesis, key, bound).unwrap()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let publish = |name: &str, bytes: &[u8]| {
+            let temporary = root.join(format!("{name}-{index}.tmp"));
+            fs::write(&temporary, bytes).unwrap();
+            fs::rename(temporary, root.join(format!("{name}-{index}"))).unwrap();
+        };
+        publish(
+            "ready",
+            listener.local_addr().unwrap().to_string().as_bytes(),
+        );
+        let start = Instant::now();
+        let mut timer = SecuredPacemaker::new(Duration::from_millis(200), start).unwrap();
+        let mut automatic = std::env::var("SPIDER_BLOCK15_TEST_AUTO").unwrap() == "1";
+        while start.elapsed() < Duration::from_secs(60) {
+            if root.join(format!("stop-{index}")).exists() {
+                return;
+            }
+            if automatic {
+                match timer.poll(&mut node, Instant::now(), bound).unwrap() {
+                    PacemakerEvent::Waiting => {}
+                    PacemakerEvent::Timeout(vote) => {
+                        publish("timeout", &serde_json::to_vec(&vote).unwrap());
+                        automatic = false; // one missing-leader round only
+                    }
+                    event => panic!("unexpected local timeout event: {event:?}"),
+                }
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = round_zero::serve(&mut node, stream, bound);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("worker listener: {e}"),
+            }
+        }
+        panic!("block15 worker exceeded test deadline");
+    }
+
+    #[test]
+    fn block15_pacemaker_missing_leader_and_process_recovery() {
+        use crate::secured_reactor::{
+            round_zero::{self, Reply, Request, Round, TimeoutRound},
+            PacemakerEvent, SecuredPacemaker, SecuredReactor,
+        };
+        use crate::secured_replay::SecurityBatch;
+        use std::{
+            fs,
+            net::SocketAddr,
+            path::{Path, PathBuf},
+            process::{Child, Command},
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Worker(Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        fn wait_file(path: &Path) -> Vec<u8> {
+            let start = Instant::now();
+            loop {
+                if let Ok(bytes) = fs::read(path) {
+                    return bytes;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "missing worker file: {path:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fn spawn(root: &Path, index: usize, automatic: bool) -> (Worker, SocketAddr) {
+            let _ = fs::remove_file(root.join(format!("ready-{index}")));
+            let _ = fs::remove_file(root.join(format!("stop-{index}")));
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "monetary_replay::tests::block15_process_worker",
+                    "--nocapture",
+                ])
+                .env("SPIDER_BLOCK15_TEST_ROOT", root)
+                .env("SPIDER_BLOCK15_TEST_INDEX", index.to_string())
+                .env(
+                    "SPIDER_BLOCK15_TEST_AUTO",
+                    if automatic { "1" } else { "0" },
+                )
+                .spawn()
+                .unwrap();
+            let worker = Worker(child);
+            let address = String::from_utf8(wait_file(&root.join(format!("ready-{index}"))))
+                .unwrap()
+                .parse()
+                .unwrap();
+            (worker, address)
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let process_id = std::process::id();
+        let directory_name = format!("spider-block15-{process_id}-{timestamp}");
+        let root = Temp(std::env::temp_dir().join(directory_name));
+        fs::create_dir(&root.0).unwrap();
+        let (genesis, seeds) = block15_fixture();
+        let initial = genesis.checkpoint();
+        let bound = START + 3000;
+        // Member zero is deliberately absent. The parent owns member one,
+        // and two other signers run independently in OS child processes.
+        let mut node = SecuredReactor::initialize(
+            &root.0.join("node-1"),
+            genesis,
+            SigningKey::from_bytes(&seeds[1]),
+            bound,
+        )
+        .unwrap();
+        let (_worker2, peer2) = spawn(&root.0, 2, true);
+        let (worker3, peer3) = spawn(&root.0, 3, true);
+        let start = Instant::now();
+        let delay = Duration::from_millis(200);
+        let mut timer = SecuredPacemaker::new(delay, start).unwrap();
+        assert!(matches!(
+            timer.poll(&mut node, start, bound).unwrap(),
+            PacemakerEvent::Waiting
+        ));
+        assert!(matches!(
+            timer
+                .poll(&mut node, start + Duration::from_millis(199), bound)
+                .unwrap(),
+            PacemakerEvent::Waiting
+        ));
+        let PacemakerEvent::Timeout(local) = timer.poll(&mut node, start + delay, bound).unwrap()
+        else {
+            panic!("expected timeout");
+        };
+        let PacemakerEvent::Timeout(repeated) =
+            timer.poll(&mut node, start + delay, bound).unwrap()
+        else {
+            panic!("expected durable timeout retry");
+        };
+        assert_eq!(local, repeated);
+        assert!(timer
+            .poll(&mut node, start - Duration::from_millis(1), bound)
+            .is_err());
+        let mut timeouts = TimeoutRound::new(&node).unwrap();
+        timeouts.record(local).unwrap();
+        for index in [2, 3] {
+            let vote = serde_json::from_slice(&wait_file(&root.0.join(format!("timeout-{index}"))))
+                .unwrap();
+            timeouts.record(vote).unwrap();
+            if index == 2 {
+                assert!(timeouts.certificate().unwrap().is_none());
+            }
+        }
+        let proof = timeouts.certificate().unwrap().unwrap();
+        node.enter_round(std::slice::from_ref(&proof)).unwrap();
+        for peer in [peer2, peer3] {
+            assert!(matches!(
+                round_zero::request(peer, &Request::EnterRound(vec![proof.clone()])).unwrap(),
+                Reply::Round(1)
+            ));
+        }
+        assert!(matches!(
+            timer.poll(&mut node, start + delay, bound).unwrap(),
+            PacemakerEvent::Waiting
+        ));
+        let candidate = node
+            .propose(START + 1000, vec![], SecurityBatch::default(), bound)
+            .unwrap();
+        let mut round = Round::new(&node, candidate.clone(), bound).unwrap();
+        round
+            .record(node.prevote(&candidate, bound).unwrap())
+            .unwrap();
+        assert!(matches!(
+            timer.poll(&mut node, start + delay + delay, bound).unwrap(),
+            PacemakerEvent::BlockedByVote
+        ));
+        for peer in [peer2, peer3] {
+            let Reply::Vote(vote) =
+                round_zero::request(peer, &Request::Prevote(Box::new(candidate.clone()))).unwrap()
+            else {
+                panic!("expected prevote");
+            };
+            round.record(*vote).unwrap();
+        }
+        let prevotes = round.quorum(VoteStep::Prevote).unwrap().unwrap();
+        round
+            .record(node.precommit(&candidate, &prevotes, bound).unwrap())
+            .unwrap();
+        for peer in [peer2, peer3] {
+            let Reply::Vote(vote) = round_zero::request(
+                peer,
+                &Request::Precommit {
+                    candidate: Box::new(candidate.clone()),
+                    prevotes: prevotes.clone(),
+                },
+            )
+            .unwrap() else {
+                panic!("expected precommit");
+            };
+            round.record(*vote).unwrap();
+        }
+        // Crash member three after its durable precommit, before finalization.
+        drop(worker3);
+        fs::write(root.0.join("pin-3"), serde_json::to_vec(&initial).unwrap()).unwrap();
+        let (_restarted3, peer3) = spawn(&root.0, 3, false);
+        let Reply::Vote(recovered) = round_zero::request(
+            peer3,
+            &Request::Precommit {
+                candidate: Box::new(candidate),
+                prevotes,
+            },
+        )
+        .unwrap() else {
+            panic!("expected recovered precommit");
+        };
+        assert!(!round.record(*recovered).unwrap());
+        let evidence = round.certificate().unwrap().unwrap();
+        let pin = node.finalize(&evidence, bound).unwrap();
+        assert_eq!(pin.height, 1);
+        // Original leader returns and validates the same complete certificate.
+        let (_worker0, peer0) = spawn(&root.0, 0, false);
+        for peer in [peer0, peer2, peer3] {
+            let Reply::Checkpoint(checkpoint) =
+                round_zero::request(peer, &Request::Finalize(Box::new(evidence.clone()))).unwrap()
+            else {
+                panic!("expected checkpoint");
+            };
+            assert_eq!(*checkpoint, pin);
+            let Reply::Evidence(record) =
+                round_zero::request(peer, &Request::Evidence { height: 1 }).unwrap()
+            else {
+                panic!("expected evidence");
+            };
+            assert_eq!(record.certificate.proposal.block.hash, pin.tip);
+        }
+        // This test is not a cross-round unlock or authenticated transport test.
+    }
 }
