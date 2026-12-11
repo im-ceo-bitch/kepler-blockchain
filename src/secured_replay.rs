@@ -1,16 +1,19 @@
 //! Combined monetary/security execution for signed BFT certificates in a new
 //! disposable rehearsal namespace. NOT connected to the live reactor or RPC.
 use crate::{
-    bft_phase2::Phase2Vote,
+    bft_phase2::{Ballot, Phase2Quorum, Phase2Vote},
     bft_proposal::SignedProposal,
     block::{transaction_root, Block},
     codec,
-    consensus::{TimeoutCertificate, ValidatorSet},
+    consensus::{TimeoutCertificate, ValidatorSet, VoteStep},
     finality_gate::FinalityEvidence,
     monetary_replay::{MonetaryReplay, ReplayCheckpoint, MAX_STEP_MS, MAX_TXS},
-    security_rehearsal::{Approval, DraftPolicy, SecurityRehearsal, StakeCommand},
+    security_rehearsal::{
+        self, Approval, DraftPolicy, SecurityRehearsal, StakeCommand, TimedTerms, TreasuryRotation,
+    },
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Bounded local rehearsal: only conservative pre-vote timeouts, no lock transfer.
 pub const MAX_SECURED_ROUND: u32 = 8;
@@ -39,6 +42,12 @@ pub struct SecurityBatch {
     pub approvals: Vec<Vec<Approval>>,
     pub offences: Vec<(Phase2Vote, Phase2Vote)>,
     pub commands: Vec<StakeCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treasury_rotation: Option<TreasuryRotation>,
+    /// For the signed timed domain only: the previous block's signed precommit
+    /// quorum. Included in the current block's state commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_receipt: Option<Phase2Quorum>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +55,13 @@ pub struct SecurityBatch {
 pub struct SecuredEvidence {
     pub certificate: FinalityEvidence,
     pub security: SecurityBatch,
+}
+
+/// Explicit candidate parameters in atomic SPD units; no defaults are approved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenesisFunding {
+    pub community_unlock_atomic: u64,
+    pub bond_per_validator_atomic: u64,
 }
 
 #[derive(Clone)]
@@ -65,7 +81,148 @@ impl SecuredReplay {
         roles: [String; 6],
         original_set: &ValidatorSet,
         verified_manifest_message: &[u8],
+        policy: DraftPolicy,
+    ) -> Result<Self, String> {
+        Self::build(
+            legacy_chain_id,
+            genesis_ms,
+            roles,
+            original_set,
+            verified_manifest_message,
+            policy,
+            None,
+            None,
+        )
+    }
+
+    /// Separate genesis-funded candidate. Caller must independently verify
+    /// manifest possession proofs AND the approved funding terms before use.
+    /// No live activation, new mint authority, or change to existing V2 history.
+    pub fn new_funded_rehearsal(
+        legacy_chain_id: String,
+        genesis_ms: u64,
+        roles: [String; 6],
+        original_set: &ValidatorSet,
+        verified_manifest_message: &[u8],
+        policy: DraftPolicy,
+        funding: GenesisFunding,
+    ) -> Result<Self, String> {
+        Self::build(
+            legacy_chain_id,
+            genesis_ms,
+            roles,
+            original_set,
+            verified_manifest_message,
+            policy,
+            Some(funding),
+            None,
+        )
+    }
+
+    /// Returns the exact checkpoint and bytes to sign, not a usable replay object.
+    /// The caller must still pin and independently verify the upstream issuance manifest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_signed_funding(
+        legacy_chain_id: String,
+        genesis_ms: u64,
+        roles: [String; 6],
+        original_set: &ValidatorSet,
+        verified_manifest_message: &[u8],
+        policy: DraftPolicy,
+        funding: GenesisFunding,
+        terms: TimedTerms,
+    ) -> Result<(ReplayCheckpoint, Vec<u8>), String> {
+        let candidate = Self::build(
+            legacy_chain_id,
+            genesis_ms,
+            roles,
+            original_set,
+            verified_manifest_message,
+            policy,
+            Some(funding),
+            Some(terms),
+        )?;
+        let pin = candidate.checkpoint();
+        Ok((pin.clone(), Self::funding_message(&pin)))
+    }
+
+    fn funding_message(pin: &ReplayCheckpoint) -> Vec<u8> {
+        let mut bytes = b"SPIDER/M01/SIGNED-TIMED-GENESIS/V1\0".to_vec();
+        for value in [&pin.chain_id, &pin.genesis_hash, &pin.tip, &pin.state_root] {
+            codec::push_str(&mut bytes, value);
+        }
+        codec::push_u64(&mut bytes, pin.height);
+        bytes
+    }
+
+    /// Explicit approval from ALL six allocation owners, all four validators,
+    /// and all initial Treasury approval keys plus the independent liquidity owner.
+    /// Still a closed rehearsal domain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed_funding(
+        legacy_chain_id: String,
+        genesis_ms: u64,
+        roles: [String; 6],
+        original_set: &ValidatorSet,
+        verified_manifest_message: &[u8],
+        policy: DraftPolicy,
+        funding: GenesisFunding,
+        terms: TimedTerms,
+        approvals: &[Approval],
+    ) -> Result<Self, String> {
+        let candidate = Self::build(
+            legacy_chain_id,
+            genesis_ms,
+            roles.clone(),
+            original_set,
+            verified_manifest_message,
+            policy.clone(),
+            Some(funding),
+            Some(terms),
+        )?;
+        let mut expected: BTreeSet<String> = roles.into_iter().collect();
+        for key in original_set
+            .members
+            .iter()
+            .map(|m| &m.public_key)
+            .chain(policy.treasury_signers.iter())
+        {
+            let addr = crate::address::from_public_key(&security_rehearsal::fixed::<32>(key)?);
+            if !expected.insert(addr) {
+                return Err("funding authority overlap".into());
+            }
+        }
+        if !expected.insert(crate::address::from_public_key(&terms.liquidity_key)) {
+            return Err("liquidity authority overlap".into());
+        }
+        if approvals.len() != expected.len() {
+            return Err("all genesis authorities must approve".into());
+        }
+        let message = Self::funding_message(&candidate.checkpoint());
+        for approval in approvals {
+            let addr = crate::address::from_public_key(&security_rehearsal::fixed::<32>(
+                &approval.signer,
+            )?);
+            if !expected.remove(&addr) {
+                return Err("unexpected or duplicate funding approval".into());
+            }
+            security_rehearsal::verify(&approval.signer, &approval.signature, &message)?;
+        }
+        if !expected.is_empty() {
+            return Err("missing funding approvals".into());
+        }
+        Ok(candidate)
+    }
+
+    fn build(
+        legacy_chain_id: String,
+        genesis_ms: u64,
+        roles: [String; 6],
+        original_set: &ValidatorSet,
+        verified_manifest_message: &[u8],
         mut policy: DraftPolicy,
+        funding: Option<GenesisFunding>,
+        timed: Option<TimedTerms>,
     ) -> Result<Self, String> {
         if verified_manifest_message.is_empty()
             || verified_manifest_message.len() > 4096
@@ -85,12 +242,59 @@ impl SecuredReplay {
         for signer in &policy.treasury_signers {
             codec::push_str(&mut domain, signer);
         }
+        if let Some(plan) = funding {
+            codec::push_str(&mut domain, "FUNDED-GENESIS/V1");
+            codec::push_u64(&mut domain, plan.community_unlock_atomic);
+            codec::push_u64(&mut domain, plan.bond_per_validator_atomic);
+        }
+        if let Some(terms) = timed {
+            terms.validate()?;
+            if funding.is_none() {
+                return Err("timed genesis requires funding".into());
+            }
+            codec::push_str(&mut domain, "SIGNED-TIMED-CERTIFIED-REWARDS/V1");
+            terms.encode(&mut domain);
+        }
         let manifest = codec::hash(&domain);
         let base =
             MonetaryReplay::new(legacy_chain_id, genesis_ms, roles, original_set, &manifest)?;
-        let set = base.validator_set().clone();
-        let tip = base.tip().to_owned();
-        let state = SecurityRehearsal::new(base.state().clone(), set.clone(), policy)?;
+        let mut set = base.validator_set().clone();
+        let mut tip = base.tip().to_owned();
+        let mut money = base.state().clone();
+        if let Some(plan) = funding {
+            money
+                .fund_genesis_community(
+                    plan.community_unlock_atomic,
+                    plan.bond_per_validator_atomic,
+                )
+                .map_err(|e| format!("invalid genesis funding: {e:?}"))?;
+            if let Some(terms) = timed {
+                let liquidity = crate::address::from_public_key(&terms.liquidity_key);
+                if policy
+                    .treasury_signers
+                    .iter()
+                    .any(|s| s == &hex::encode(terms.liquidity_key))
+                {
+                    return Err("liquidity key overlaps Treasury quorum".into());
+                }
+                money
+                    .fund_liquidity_custody(&liquidity, plan.bond_per_validator_atomic)
+                    .map_err(|e| format!("invalid liquidity funding: {e:?}"))?;
+            }
+            let mut bytes = b"SPIDER/M01/FUNDED-GENESIS/V1\0".to_vec();
+            codec::push_str(&mut bytes, &tip);
+            codec::push_str(&mut bytes, &money.state_root());
+            tip = codec::hex_hash(&bytes);
+            set = ValidatorSet::new(set.chain_id.clone(), tip.clone(), set.members.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut state = SecurityRehearsal::new(money, set.clone(), policy)?;
+        if let Some(plan) = funding {
+            state.lock_genesis_bonds(plan.bond_per_validator_atomic)?;
+        }
+        if let Some(terms) = timed {
+            state.enable_timed_terms(terms)?;
+        }
         let commitment = state.state_root();
         Ok(Self {
             state,
@@ -114,6 +318,34 @@ impl SecuredReplay {
             tip: self.tip.clone(),
             state_root: self.commitment.clone(),
         }
+    }
+
+    fn reward_participants(&self, batch: &SecurityBatch) -> Result<BTreeSet<String>, String> {
+        let height = self.state.money().height();
+        if !self.state.has_timed_terms() || height == 0 {
+            if batch.reward_receipt.is_some() {
+                return Err("unexpected reward receipt".into());
+            }
+            return Ok(BTreeSet::new());
+        }
+        let proof = batch
+            .reward_receipt
+            .as_ref()
+            .ok_or("previous certified reward receipt required")?;
+        let round = proof.votes.first().ok_or("empty reward receipt")?.round;
+        if round > MAX_SECURED_ROUND {
+            return Err("reward receipt round outside domain".into());
+        }
+        proof
+            .verify(
+                &self.set,
+                height,
+                round,
+                VoteStep::Precommit,
+                &Ballot::Block(self.tip.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(proof.votes.iter().map(|vote| vote.signer.clone()).collect())
     }
 
     fn execute(
@@ -159,13 +391,16 @@ impl SecuredReplay {
             .cloned()
             .zip(batch.approvals.iter().cloned())
             .collect();
+        let participants = self.reward_participants(batch)?;
         let mut next = self.state.clone();
-        next.apply_with_rewards(
+        next.apply_timed_block(
             block.height,
             block.timestamp_ms,
             &txs,
             &batch.offences,
             &batch.commands,
+            batch.treasury_rotation.as_ref(),
+            &participants,
         )?;
         let mut commitment = b"SPIDER/M01/SECURED-REHEARSAL/STATE/V1\0".to_vec();
         codec::push_str(&mut commitment, &next.state_root());

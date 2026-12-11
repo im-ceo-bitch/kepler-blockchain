@@ -22,9 +22,13 @@ pub enum MonetaryError {
 /// Draft: no initial unlock; continuous linear vesting AFTER cliff, no catch-up.
 /// Only a consensus-authenticated time source may be used in a future live engine.
 pub fn locked_amount(role: usize, elapsed_ms: u64) -> Option<u64> {
+    locked_principal(role, elapsed_ms, 0)
+}
+
+fn locked_principal(role: usize, elapsed_ms: u64, initial_unlock: u64) -> Option<u64> {
     let end = *YEARS.get(role)? * YEAR_MS;
     let start = CLIFF[role] * YEAR_MS;
-    let initial = policy::allocation_amount(role);
+    let initial = policy::allocation_amount(role).checked_sub(initial_unlock)?;
     let progress = elapsed_ms.saturating_sub(start).min(end - start);
     let unlocked = (u128::from(initial) * u128::from(progress) / u128::from(end - start)) as u64;
     Some(initial - unlocked)
@@ -49,6 +53,8 @@ pub struct MonetaryState {
     accounts: BTreeMap<String, Account>,
     // Authorized but unpaid budget is segregated; only the secured rehearsal may pay it.
     reward_pool: u64,
+    // Nonzero only for the separately domain-bound funded genesis candidate.
+    initial_community_unlock: u64,
     // Counts actual account funds + segregated budget, not circulating supply.
     issued: u64,
 }
@@ -137,6 +143,7 @@ impl MonetaryState {
             validators,
             accounts,
             reward_pool: 0,
+            initial_community_unlock: 0,
             issued: policy::GENESIS_SUPPLY,
         };
         state.check()?;
@@ -150,6 +157,88 @@ impl MonetaryState {
         self.chain_id = chain_id;
         Ok(())
     }
+    /// Genesis-only funding for a distinct, non-activated rehearsal domain.
+    /// Four equal bonds are debited from the community role, never minted.
+    /// The remaining initial unlock stays in the community custody account.
+    pub(crate) fn fund_genesis_community(
+        &mut self,
+        unlock: u64,
+        bond: u64,
+    ) -> Result<(), MonetaryError> {
+        let total_bonds = bond.checked_mul(4).ok_or(MonetaryError::Overflow)?;
+        if self.height != 0
+            || self.timestamp_ms != self.genesis_ms
+            || self.initial_community_unlock != 0
+            || self.issued != policy::GENESIS_SUPPLY
+            || bond == 0
+            || unlock < total_bonds
+            || unlock > policy::allocation_amount(0)
+            || self.validators.iter().any(|a| self.balance(a) != 0)
+        {
+            return Err(MonetaryError::Configuration);
+        }
+        let mut next = self.clone();
+        next.initial_community_unlock = unlock;
+        let community = next
+            .accounts
+            .get_mut(&next.roles[0])
+            .ok_or(MonetaryError::Invariant)?;
+        community.balance = community
+            .balance
+            .checked_sub(total_bonds)
+            .ok_or(MonetaryError::Funds)?;
+        for validator in next.validators.clone() {
+            next.credit(&validator, bond)?;
+        }
+        next.check()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Transfer the genesis-unlocked remainder to an independent custody key.
+    /// This is a distribution of existing funds, not a mint or a new vesting tranche.
+    pub(crate) fn fund_liquidity_custody(
+        &mut self,
+        owner: &str,
+        bond: u64,
+    ) -> Result<(), MonetaryError> {
+        if self.height != 0
+            || self.timestamp_ms != self.genesis_ms
+            || self.initial_community_unlock == 0
+            || !canonical_address(owner)
+            || self
+                .roles
+                .iter()
+                .chain(self.validators.iter())
+                .any(|a| a == owner)
+            || self.accounts.contains_key(owner)
+        {
+            return Err(MonetaryError::Configuration);
+        }
+        let amount = self
+            .initial_community_unlock
+            .checked_sub(bond.checked_mul(4).ok_or(MonetaryError::Overflow)?)
+            .ok_or(MonetaryError::Funds)?;
+        let mut next = self.clone();
+        let community = next
+            .accounts
+            .get_mut(&next.roles[0])
+            .ok_or(MonetaryError::Invariant)?;
+        community.balance = community
+            .balance
+            .checked_sub(amount)
+            .ok_or(MonetaryError::Funds)?;
+        next.credit(owner, amount)?;
+        next.accounts.entry(owner.to_owned()).or_default();
+        next.check()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub(crate) fn initial_community_unlock(&self) -> u64 {
+        self.initial_community_unlock
+    }
+
     pub fn chain_id(&self) -> &str {
         &self.chain_id
     }
@@ -161,7 +250,16 @@ impl MonetaryState {
     }
     pub fn locked(&self, addr: &str) -> u64 {
         self.roles.iter().position(|a| a == addr).map_or(0, |i| {
-            locked_amount(i, self.timestamp_ms - self.genesis_ms).expect("known role")
+            locked_principal(
+                i,
+                self.timestamp_ms - self.genesis_ms,
+                if i == 0 {
+                    self.initial_community_unlock
+                } else {
+                    0
+                },
+            )
+            .expect("known role and valid principal")
         })
     }
     pub fn spendable(&self, addr: &str) -> u64 {
@@ -349,6 +447,70 @@ impl MonetaryState {
         *self = next;
         Ok(())
     }
+    /// Time-weighted candidate: each validator earns at most one quarter of the
+    /// annual budget. Fractions and unearned funds stay in the segregated pool.
+    pub(crate) fn pay_weighted_rewards(
+        &mut self,
+        previous_issued: u64,
+        weights: &BTreeMap<String, u64>,
+    ) -> Result<(), MonetaryError> {
+        let budget = self
+            .issued
+            .checked_sub(previous_issued)
+            .ok_or(MonetaryError::Invariant)?;
+        if weights.len() > 4
+            || weights
+                .iter()
+                .any(|(a, w)| !self.validators.contains(a) || *w > YEAR_MS)
+        {
+            return Err(MonetaryError::Configuration);
+        }
+        let mut next = self.clone();
+        for (addr, weight) in weights {
+            let share =
+                (u128::from(budget) * u128::from(*weight) / (4 * u128::from(YEAR_MS))) as u64;
+            next.reward_pool = next
+                .reward_pool
+                .checked_sub(share)
+                .ok_or(MonetaryError::Invariant)?;
+            next.credit(addr, share)?;
+        }
+        next.check()?;
+        *self = next;
+        Ok(())
+    }
+    pub(crate) fn genesis_ms(&self) -> u64 {
+        self.genesis_ms
+    }
+
+    /// Migrate custody, including the remaining vesting obligation, to a fresh
+    /// address. Preserve the retired account nonce to prevent transfer replay.
+    pub(crate) fn rotate_treasury(&mut self, new_address: &str) -> Result<(), MonetaryError> {
+        if !canonical_address(new_address)
+            || self
+                .roles
+                .iter()
+                .chain(self.validators.iter())
+                .any(|a| a == new_address)
+            || self.accounts.contains_key(new_address)
+        {
+            return Err(MonetaryError::Configuration);
+        }
+        let mut next = self.clone();
+        let old = next
+            .accounts
+            .get_mut(&next.roles[1])
+            .ok_or(MonetaryError::Invariant)?;
+        let amount = std::mem::take(&mut old.balance);
+        next.roles[1] = new_address.to_owned();
+        next.credit(new_address, amount)?;
+        // Even a zero-balance replacement must reserve its account identity.
+        next.accounts.entry(new_address.to_owned()).or_default();
+        next.check()?;
+        *self = next;
+        Ok(())
+    }
+
     pub(crate) fn security_scope(&self) -> (&str, &[String; 6], &[String; 4]) {
         (&self.chain_id, &self.roles, &self.validators)
     }
@@ -378,7 +540,13 @@ impl MonetaryState {
     }
     /// Experimental canonical commitment, not the deployed Ledger state root.
     pub fn state_root(&self) -> String {
-        let mut b = b"SPIDER/M01/RESEARCH-STATE/V1\0".to_vec();
+        let mut b = if self.initial_community_unlock == 0 {
+            b"SPIDER/M01/RESEARCH-STATE/V1\0".to_vec()
+        } else {
+            let mut bytes = b"SPIDER/M01/FUNDED-REHEARSAL-STATE/V1\0".to_vec();
+            codec::push_u64(&mut bytes, self.initial_community_unlock);
+            bytes
+        };
         codec::push_str(&mut b, &self.chain_id);
         for n in [
             self.genesis_ms,
@@ -461,6 +629,71 @@ mod tests {
         }
         assert_eq!(m.issued(), policy::MAX_SUPPLY);
         assert_eq!(m.reward_pool(), policy::VALIDATOR_RESERVE);
+    }
+    #[test]
+    fn funded_genesis_preserves_supply_and_vesting_principal() {
+        let mut m = model();
+        let initial = m.clone();
+        let unlock = 10_000_000_000_000_000;
+        let bond = 1_000_000_000_000_000;
+        for (u, b) in [
+            (0, bond),
+            (unlock, u64::MAX),
+            (policy::allocation_amount(0) + 1, bond),
+            (unlock, 0),
+        ] {
+            assert!(m.fund_genesis_community(u, b).is_err());
+            assert_eq!(m, initial);
+        }
+        m.fund_genesis_community(unlock, bond).unwrap();
+        assert_eq!(m.issued(), policy::GENESIS_SUPPLY);
+        assert_eq!(m.spendable(&addr(1)), unlock - 4 * bond);
+        assert_eq!(m.locked(&addr(1)), policy::allocation_amount(0) - unlock);
+        assert_eq!(m.balance(&addr(11)), bond);
+        assert_ne!(m.state_root(), initial.state_root());
+        let funded = m.clone();
+        assert!(m.fund_genesis_community(unlock, bond).is_err());
+        assert_eq!(m, funded);
+        for y in 1..=16 {
+            m.apply_candidate(y, START + y * YEAR_MS, &[]).unwrap();
+            let principal = policy::allocation_amount(0) - unlock;
+            let vested = (u128::from(principal) * u128::from(y.min(12)) / 12) as u64;
+            assert_eq!(m.locked(&addr(1)), principal - vested);
+            assert_eq!(m.locked(&addr(4)), locked_amount(3, y * YEAR_MS).unwrap());
+            assert_eq!(
+                m.issued(),
+                policy::GENESIS_SUPPLY
+                    + policy::cumulative_reward_budget(y.min(15) as u32).unwrap()
+            );
+        }
+        assert_eq!(m.issued(), policy::MAX_SUPPLY);
+        assert_eq!(m.reward_pool(), policy::VALIDATOR_RESERVE);
+    }
+
+    #[test]
+    fn weighted_rewards_conserve_unearned_budget() {
+        let mut m = model();
+        let before = m.issued();
+        m.apply_candidate(1, START + YEAR_MS, &[]).unwrap();
+        let budget = policy::annual_reward_budget(1).unwrap();
+        let validators = m.validators.clone();
+        let weights = BTreeMap::from([
+            (validators[0].clone(), YEAR_MS),
+            (validators[1].clone(), YEAR_MS / 2),
+        ]);
+        m.pay_weighted_rewards(before, &weights).unwrap();
+        assert_eq!(m.balance(&validators[0]), budget / 4);
+        assert_eq!(m.balance(&validators[1]), budget / 8);
+        assert_eq!(m.reward_pool(), budget - budget / 4 - budget / 8);
+        assert_eq!(m.issued(), before + budget);
+        let snapshot = m.clone();
+        assert!(m
+            .pay_weighted_rewards(
+                m.issued(),
+                &BTreeMap::from([(validators[0].clone(), YEAR_MS + 1)])
+            )
+            .is_err());
+        assert_eq!(m, snapshot);
     }
     #[test]
     fn atomic_failures_and_fees() {

@@ -139,7 +139,8 @@ def collect(chain, root=None, native=False):
                     ('cargo_test', ['cargo','test','--locked','--all-targets','--','--test-threads=1']),
                     ('clippy', ['cargo','clippy','--locked','--all-targets','--','-D','warnings']),
                     ('release_build', ['cargo','build','--locked','--release','--bin','spider-validator','--bin','spider-issuance-check']),
-                    ('disposable_genesis_native', [py,'testnet/private_spd_gate.py','target/release/spider-issuance-check'])]
+                    ('disposable_genesis_native', [py,'testnet/private_spd_gate.py','target/release/spider-issuance-check']),
+                    ('signed_funded_genesis_native', [py,'testnet/block18_native_genesis_gate.py','target/release/spider-issuance-check'])]
     can_run = native and shutil.which('cargo') is not None
     for name, command in native_steps:
         if can_run:

@@ -389,6 +389,338 @@ mod tests {
         assert_eq!(m.state().issued(), crate::monetary_policy::GENESIS_SUPPLY);
     }
     #[test]
+    fn block16_funded_genesis_bonds_and_certified_transfers() {
+        use crate::monetary_policy as policy;
+        use crate::secured_replay::{
+            GenesisFunding, SecuredEvidence, SecuredReplay, SecurityBatch,
+        };
+        use crate::security_rehearsal::DraftPolicy;
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let bond = 1_000_000_000_000_000;
+        let unlock = 10_000_000_000_000_000;
+        let draft = DraftPolicy {
+            minimum_bond: bond,
+            unbond_blocks: 3,
+            slash_bps: 500,
+            treasury_threshold: 3,
+            treasury_signers: (21..26)
+                .map(|i| hex::encode(key(i).verifying_key().to_bytes()))
+                .collect(),
+        };
+        let build = |funding| {
+            SecuredReplay::new_funded_rehearsal(
+                legacy.clone(),
+                START,
+                roles.clone(),
+                &set,
+                b"block16 disposable fixture",
+                draft.clone(),
+                funding,
+            )
+        };
+        let plan = GenesisFunding {
+            community_unlock_atomic: unlock,
+            bond_per_validator_atomic: bond,
+        };
+        let mut m = build(plan).unwrap();
+        let pin = m.checkpoint();
+        let mut other = build(GenesisFunding {
+            community_unlock_atomic: unlock + 1,
+            ..plan
+        })
+        .unwrap();
+        assert_ne!(pin.chain_id, other.checkpoint().chain_id);
+        assert_ne!(pin.genesis_hash, other.checkpoint().genesis_hash);
+        assert_eq!(pin, build(plan).unwrap().checkpoint());
+        assert!(build(GenesisFunding {
+            bond_per_validator_atomic: bond - 1,
+            ..plan
+        })
+        .is_err());
+        assert!(build(GenesisFunding {
+            community_unlock_atomic: 4 * bond - 1,
+            ..plan
+        })
+        .is_err());
+        let old = SecuredReplay::new(
+            legacy.clone(),
+            START,
+            roles.clone(),
+            &set,
+            b"block16 disposable fixture",
+            draft.clone(),
+        )
+        .unwrap();
+        assert_ne!(pin.chain_id, old.checkpoint().chain_id);
+        assert_eq!(m.state().money().issued(), policy::GENESIS_SUPPLY);
+        assert_eq!(m.state().money().spendable(&addr(1)), unlock - 4 * bond);
+        assert_eq!(m.state().money().spendable(&addr(4)), 0);
+        for signer in keys.keys() {
+            assert!(m.state().eligible(signer));
+            assert_eq!(m.state().bonded(signer), bond);
+        }
+        let transfer = |from, amount| {
+            Transfer {
+                chain_id: pin.chain_id.clone(),
+                sender: addr(from),
+                recipient: addr(20),
+                asset_id: SPD.into(),
+                amount,
+                nonce: 0,
+                gas_limit: BASE_TRANSFER_GAS,
+                max_fee_per_gas: 1,
+                expiry_height: 10,
+            }
+            .sign(&key(from))
+        };
+        let now = START + 1000;
+        let batch = SecurityBatch {
+            approvals: vec![vec![]],
+            ..Default::default()
+        };
+        assert!(m
+            .candidate(now, vec![transfer(11, 1)], &batch, now)
+            .is_err());
+        assert!(m.candidate(now, vec![transfer(4, 1)], &batch, now).is_err());
+        let block = m
+            .candidate(now, vec![transfer(1, 100)], &batch, now)
+            .unwrap();
+        let evidence = SecuredEvidence {
+            certificate: sign_block_for_set(m.validator_set(), &keys, block),
+            security: batch,
+        };
+        let other_pin = other.checkpoint();
+        assert!(other.commit(&evidence, now).is_err());
+        assert_eq!(other.checkpoint(), other_pin);
+        m.commit(&evidence, now).unwrap();
+        assert_eq!(m.state().money().balance(&addr(20)), 100);
+        assert_eq!(m.state().money().issued(), policy::GENESIS_SUPPLY);
+        assert_eq!(m.state().money().reward_pool(), 0);
+        let final_pin = m.checkpoint();
+        assert!(m.commit(&evidence, now).is_err());
+        assert_eq!(m.checkpoint(), final_pin);
+    }
+    #[test]
+    fn block16_signed_timed_genesis_and_treasury_recovery() {
+        use crate::secured_replay::{
+            GenesisFunding, SecuredEvidence, SecuredReplay, SecurityBatch,
+        };
+        use crate::security_rehearsal::{Approval, DraftPolicy, TimedTerms, TreasuryRotation};
+        assert_eq!(
+            serde_json::to_string(&SecurityBatch::default()).unwrap(),
+            r#"{"approvals":[],"offences":[],"commands":[]}"#
+        );
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let pk = |i| hex::encode(key(i).verifying_key().to_bytes());
+        let bond = 1_000_000_000_000_000;
+        let funding = GenesisFunding {
+            community_unlock_atomic: 10 * bond,
+            bond_per_validator_atomic: bond,
+        };
+        let draft = DraftPolicy {
+            minimum_bond: bond,
+            unbond_blocks: 3,
+            slash_bps: 500,
+            treasury_threshold: 3,
+            treasury_signers: (21..26).map(pk).collect(),
+        };
+        let terms = TimedTerms {
+            unbond_ms: 6000,
+            evidence_ms: 3000,
+            treasury_recovery_ms: 2000,
+            liquidity_key: key(40).verifying_key().to_bytes(),
+        };
+        let (pin, message) = SecuredReplay::preview_signed_funding(
+            legacy.clone(),
+            START,
+            roles.clone(),
+            &set,
+            b"timed candidate fixture",
+            draft.clone(),
+            funding,
+            terms,
+        )
+        .unwrap();
+        let sign = |i, msg: &[u8]| Approval {
+            signer: pk(i),
+            signature: hex::encode(crypto::sign(&key(i), msg)),
+        };
+        let approvals: Vec<_> = (1..7)
+            .chain(11..15)
+            .chain(21..26)
+            .chain(std::iter::once(40))
+            .map(|i| sign(i, &message))
+            .collect();
+        let build = |terms, approvals: &[Approval]| {
+            SecuredReplay::new_signed_funding(
+                legacy.clone(),
+                START,
+                roles.clone(),
+                &set,
+                b"timed candidate fixture",
+                draft.clone(),
+                funding,
+                terms,
+                approvals,
+            )
+        };
+        assert!(build(terms, &approvals[..15]).is_err());
+        assert!(build(
+            TimedTerms {
+                treasury_recovery_ms: 2001,
+                ..terms
+            },
+            &approvals
+        )
+        .is_err());
+        let mut duplicate = approvals.clone();
+        duplicate[0] = duplicate[1].clone();
+        assert!(build(terms, &duplicate).is_err());
+        let mut m = build(terms, &approvals).unwrap();
+        assert_eq!(pin, m.checkpoint());
+        assert_eq!(m.state().money().spendable(&addr(40)), 6 * bond);
+        assert_eq!(m.state().money().spendable(&addr(1)), 0);
+        let mut new_signers: Vec<_> = (31..36).map(pk).collect();
+        new_signers.sort();
+        let mut plan = TreasuryRotation {
+            nonce: 0,
+            height: 1,
+            new_owner: pk(30),
+            new_signers,
+            new_threshold: 3,
+            approvals: vec![],
+            possession: vec![],
+        };
+        let message = m.state().treasury_rotation_message(&plan).unwrap();
+        plan.approvals = (21..24).map(|i| sign(i, &message)).collect();
+        plan.possession = (30..36).map(|i| sign(i, &message)).collect();
+        let mut forged = plan.clone();
+        forged.new_threshold = 4;
+        let wrong = SecurityBatch {
+            treasury_rotation: Some(forged),
+            ..Default::default()
+        };
+        assert!(m
+            .candidate(START + 1000, vec![], &wrong, START + 1000)
+            .is_err());
+        let mut short = plan.clone();
+        short.approvals.pop();
+        let wrong = SecurityBatch {
+            treasury_rotation: Some(short),
+            ..Default::default()
+        };
+        assert!(m
+            .candidate(START + 1000, vec![], &wrong, START + 1000)
+            .is_err());
+        assert_eq!(m.checkpoint(), pin);
+        let batch = SecurityBatch {
+            treasury_rotation: Some(plan),
+            ..Default::default()
+        };
+        let old_balance = m.state().money().balance(&addr(2));
+        let mut receipt = None;
+        for (now, mut sidecar) in [
+            (START + 1000, batch),
+            (START + 2000, SecurityBatch::default()),
+            (START + 3000, SecurityBatch::default()),
+        ] {
+            sidecar.reward_receipt = receipt.clone();
+            if now > START + 1000 {
+                assert!(m
+                    .candidate(now, vec![], &SecurityBatch::default(), now)
+                    .is_err());
+                let mut wrong = sidecar.clone();
+                if let Some(proof) = &mut wrong.reward_receipt {
+                    proof.votes[0].signature = "00".repeat(64);
+                }
+                assert!(m.candidate(now, vec![], &wrong, now).is_err());
+            }
+            let block = m.candidate(now, vec![], &sidecar, now).unwrap();
+            let record = SecuredEvidence {
+                certificate: sign_block_for_set(m.validator_set(), &keys, block),
+                security: sidecar,
+            };
+            receipt = Some(record.certificate.precommits.clone());
+            m.commit(&record, now).unwrap();
+            if now < START + 3000 {
+                assert_eq!(m.state().money().balance(&addr(30)), 0);
+                let tx = Transfer {
+                    chain_id: pin.chain_id.clone(),
+                    sender: addr(40),
+                    recipient: addr(30),
+                    asset_id: SPD.into(),
+                    amount: 1,
+                    nonce: 0,
+                    gas_limit: BASE_TRANSFER_GAS,
+                    max_fee_per_gas: 1,
+                    expiry_height: 10,
+                }
+                .sign(&key(40));
+                let batch = SecurityBatch {
+                    approvals: vec![vec![]],
+                    reward_receipt: receipt.clone(),
+                    ..Default::default()
+                };
+                assert!(m.candidate(now + 1, vec![tx], &batch, now + 1).is_err());
+            }
+        }
+        assert_eq!(m.state().money().balance(&addr(2)), 0);
+        assert_eq!(m.state().money().balance(&addr(30)), old_balance);
+        assert_eq!(
+            m.state().money().issued(),
+            crate::monetary_policy::GENESIS_SUPPLY
+        );
+        let transfer = Transfer {
+            chain_id: pin.chain_id,
+            sender: addr(30),
+            recipient: addr(20),
+            asset_id: SPD.into(),
+            amount: 1,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 10,
+        }
+        .sign(&key(30));
+        let message = m.state().treasury_message(&transfer);
+        let stale = SecurityBatch {
+            approvals: vec![(21..24).map(|i| sign(i, &message)).collect()],
+            reward_receipt: receipt.clone(),
+            ..Default::default()
+        };
+        assert!(m
+            .candidate(START + 4000, vec![transfer.clone()], &stale, START + 4000)
+            .is_err());
+        let correct = SecurityBatch {
+            approvals: vec![(31..34).map(|i| sign(i, &message)).collect()],
+            reward_receipt: receipt,
+            ..Default::default()
+        };
+        assert!(m
+            .candidate(START + 4000, vec![transfer], &correct, START + 4000)
+            .is_ok());
+    }
+    #[test]
     fn combined_security_certificate_rejects_missing_approvals_and_short_quorum() {
         use crate::secured_replay::{SecuredEvidence, SecuredReplay, SecurityBatch};
         use crate::security_rehearsal::{Approval, DraftPolicy};

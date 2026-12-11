@@ -1,0 +1,17 @@
+{
+  "policy": {
+    "minimum_bond": null,
+    "unbond_blocks": null,
+    "slash_bps": null,
+    "treasury_threshold": null,
+    "treasury_signers": []
+  },
+  "community_unlock_atomic": null,
+  "bond_per_validator_atomic": null,
+  "terms": {
+    "unbond_ms": null,
+    "evidence_ms": null,
+    "treasury_recovery_ms": null,
+    "liquidity_key": []
+  }
+}

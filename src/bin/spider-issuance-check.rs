@@ -313,7 +313,7 @@ fn secured_wallet_view(
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     if !(3..=9).contains(&args.len()) {
-        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --secured-wallet-view <draft-policy.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address>]".into());
+        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--preview-signed-funding <funding-terms.json> | --describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --secured-wallet-view <draft-policy.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address> | --signed-funded-wallet-view <signed-funding.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address>]".into());
     }
     let replay = check(
         serde_json::from_slice(&read(&args[1])?)?,
@@ -323,6 +323,85 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let verified = replay.ok_or("M-01 candidate required for rehearsal")?;
+    // Read-only preview: returns signing bytes, never creates a usable node.
+    if args.len() == 5 && args[3] == "--preview-signed-funding" {
+        use spider_chain::secured_replay::{GenesisFunding, SecuredReplay};
+        use spider_chain::security_rehearsal::{DraftPolicy, TimedTerms};
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FundingPreview {
+            policy: DraftPolicy,
+            community_unlock_atomic: u64,
+            bond_per_validator_atomic: u64,
+            terms: TimedTerms,
+        }
+
+        let draft: FundingPreview = serde_json::from_slice(&read(&args[4])?)?;
+        let plan = GenesisFunding {
+            community_unlock_atomic: draft.community_unlock_atomic,
+            bond_per_validator_atomic: draft.bond_per_validator_atomic,
+        };
+        let (checkpoint, message) = SecuredReplay::preview_signed_funding(
+            verified.legacy_chain_id,
+            verified.genesis_ms,
+            verified.roles,
+            &verified.original_set,
+            &verified.message,
+            draft.policy,
+            plan,
+            draft.terms,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "OFFLINE_SIGNING_PREVIEW_ONLY",
+                "checkpoint": checkpoint,
+                "signing_message_hex": hex::encode(message),
+                "live_issuance_authorized": false
+            })
+        );
+        return Ok(());
+    }
+    // Distinct signed-funded rehearsal: the old command never accepts these terms.
+    if args.len() == 9 && args[3] == "--signed-funded-wallet-view" {
+        use spider_chain::secured_replay::{GenesisFunding, SecuredEvidence, SecuredReplay};
+        use spider_chain::security_rehearsal::{Approval, DraftPolicy, TimedTerms};
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SignedFundingSpec {
+            policy: DraftPolicy,
+            community_unlock_atomic: u64,
+            bond_per_validator_atomic: u64,
+            terms: TimedTerms,
+            approvals: Vec<Approval>,
+        }
+
+        let funding: SignedFundingSpec = serde_json::from_slice(&read(&args[4])?)?;
+        let records: Vec<SecuredEvidence> = serde_json::from_slice(&read(&args[5])?)?;
+        let bound: u64 = args[6].parse()?;
+        let expected: ReplayCheckpoint = serde_json::from_slice(&read(&args[7])?)?;
+        let plan = GenesisFunding {
+            community_unlock_atomic: funding.community_unlock_atomic,
+            bond_per_validator_atomic: funding.bond_per_validator_atomic,
+        };
+        let secured = SecuredReplay::new_signed_funding(
+            verified.legacy_chain_id,
+            verified.genesis_ms,
+            verified.roles,
+            &verified.original_set,
+            &verified.message,
+            funding.policy,
+            plan,
+            funding.terms,
+            &funding.approvals,
+        )?;
+        let mut view = secured_wallet_view(secured, &records, bound, &expected, &args[8])?;
+        view["status"] = serde_json::json!("OFFLINE_SIGNED_FUNDED_REHEARSAL_ONLY");
+        println!("{view}");
+        return Ok(());
+    }
     if args.len() == 9 && args[3] == "--secured-wallet-view" {
         use spider_chain::secured_replay::{SecuredEvidence, SecuredReplay};
         use spider_chain::security_rehearsal::DraftPolicy;
