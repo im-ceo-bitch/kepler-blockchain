@@ -27,6 +27,16 @@ Our long-term goal: direct international transfers in which the receiver obtains
 | Spider VM, token factory, staking/slashing and tokenomics | Not implemented |
 | Public network, audits, real SPD and USDT | Not implemented |
 
+## Offline native SPD issuance candidate (closed-network preparation)
+
+`testnet/private_spd.py` prepares a fixed-supply, SPD-only genesis from explicit
+public keys and atomic allocations. It does not create funded private keys,
+start validators or authorize real money. `spider-issuance-check` independently
+validates the candidate and strict Ed25519 possession proofs in Rust. The
+reserved candidate chain domain is rejected by the live FinalityJournal until
+release review. Existing devnet and identity chains remain unchanged. See
+[operator instructions and blockers](docs/PRIVATE_SPD_ISSUANCE_20261211.md).
+
 ## Quick verification (Rust stable)
 
 ```bash

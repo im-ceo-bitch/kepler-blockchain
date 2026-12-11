@@ -14,7 +14,8 @@ import re
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = 'docs/IDENTITY-LEGACY-SHA256.txt'
+HISTORICAL_MANIFEST = 'docs/IDENTITY-LEGACY-SHA256.txt'
+MANIFEST = 'docs/MAINNET-REHEARSAL-LEGACY-SHA256.txt'
 EXPECTED_VERSION = '0.5.2'
 # Explicitly evolving Block 2 modules: verified by Cargo tests after rustfmt,
 # never by a stale pre-rustfmt SHA256. Original Block 1 files remain frozen.
@@ -50,6 +51,19 @@ MESSENGER_FIXTURES = frozenset({
     'tools/messenger_light_fixture.py', 'tools/messenger_names_fixture.py',
     'test-vectors/messenger-light-v1.json', 'test-vectors/messenger-names-v1.json',
 })
+# Mainnet M-01 rehearsal stages 01–10. These exact Rust paths evolve under
+# cargo fmt and native tests; all other legacy digests remain unchanged.
+# Two existing files were deliberately modified: proposal signing and storage
+# refusal for offline SPD candidates. The other nine are new modules.
+MAINNET_EVOLVED_LEGACY = frozenset({'src/bft_proposal.rs', 'src/storage.rs'})
+MAINNET_NEW_RUST = frozenset({
+    'src/monetary_engine.rs', 'src/monetary_journal.rs',
+    'src/monetary_policy.rs', 'src/monetary_replay.rs',
+    'src/secured_journal.rs', 'src/secured_reactor.rs', 'src/secured_replay.rs',
+    'src/security_evidence.rs', 'src/security_rehearsal.rs',
+})
+REVIEWED_PATHS = (BLOCK2_OWNED | IDENTITY_OWNED | MESSENGER_RUST_OWNED
+                  | MAINNET_EVOLVED_LEGACY | MAINNET_NEW_RUST)
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 
 
@@ -64,17 +78,16 @@ def required_paths(root: Path) -> set[str]:
                    'docs/SPIDERBFT_PHASE2_DESIGN_V051.md',
                    'docs/SPIDERBFT_PHASE2_V052.md'})
     result.update(MESSENGER_FIXTURES)
-    for name in BLOCK2_OWNED | IDENTITY_OWNED | MESSENGER_RUST_OWNED:
+    for name in REVIEWED_PATHS:
         source = root / name
         if not source.is_file() or source.is_symlink():
             raise AssertionError(f'missing or unsafe reviewed source: {name}')
-    return result - BLOCK2_OWNED - IDENTITY_OWNED - MESSENGER_RUST_OWNED
+    return result - REVIEWED_PATHS
 
 
-def verify(root: Path = ROOT) -> None:
-    actual_paths = required_paths(root)
-    assert actual_paths, 'empty source set'
-    digest_file = root / MANIFEST
+def read_manifest(digest_file: Path) -> dict[str, str]:
+    if not digest_file.is_file() or digest_file.is_symlink():
+        raise AssertionError(f'missing or unsafe manifest: {digest_file.name}')
     parsed: dict[str, str] = {}
     for line in digest_file.read_text(encoding='utf-8').splitlines():
         if not line or line.startswith('#'):
@@ -89,6 +102,21 @@ def verify(root: Path = ROOT) -> None:
         if path in parsed:
             raise AssertionError(f'duplicate baseline entry: {path}')
         parsed[path] = sha
+    return parsed
+
+
+def verify(root: Path = ROOT) -> None:
+    actual_paths = required_paths(root)
+    if not actual_paths:
+        raise AssertionError('empty source set')
+    historical = read_manifest(root / HISTORICAL_MANIFEST)
+    parsed = read_manifest(root / MANIFEST)
+    if not MAINNET_EVOLVED_LEGACY <= historical.keys():
+        raise AssertionError('historical baseline missing evolved legacy paths')
+    expected_legacy = {name: sha for name, sha in historical.items()
+                       if name not in MAINNET_EVOLVED_LEGACY}
+    if parsed != expected_legacy:
+        raise AssertionError('Mainnet baseline must preserve all remaining historical digests')
     if actual_paths != set(parsed):
         missing = sorted(actual_paths - parsed.keys())
         stale = sorted(parsed.keys() - actual_paths)

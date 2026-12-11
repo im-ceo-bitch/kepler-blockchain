@@ -1,0 +1,776 @@
+//! Offline certificate + monetary state re-execution. No node, persistence or signing.
+//! The rehearsal domain is intentionally rejected by the legacy Mainnet ledger.
+use crate::{
+    address,
+    bft_proposal::SignedProposal,
+    block::{transaction_root, Block},
+    codec,
+    consensus::ValidatorSet,
+    finality_gate::FinalityEvidence,
+    monetary_engine::MonetaryState,
+    monetary_policy::MAINNET_PREFIX,
+};
+
+pub const MAX_TXS: usize = 1024;
+// Conservative research-only time rule. Long downtime cannot be handled by this model.
+pub const MAX_STEP_MS: u64 = 60_000;
+
+/// Pin obtained independently from a trusted offline review. A checkpoint supplied
+/// by the same untrusted source as the history does not protect against rollback.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayCheckpoint {
+    pub chain_id: String,
+    pub genesis_hash: String,
+    pub height: u64,
+    pub tip: String,
+    pub state_root: String,
+}
+
+#[derive(Clone)]
+pub struct MonetaryReplay {
+    state: MonetaryState,
+    set: ValidatorSet,
+    tip: String,
+}
+
+impl MonetaryReplay {
+    /// Call only after validating the complete issuance candidate and possession proofs.
+    /// This is a rehearsal namespace, not a production chain identifier.
+    pub fn new(
+        legacy_chain_id: String,
+        genesis_ms: u64,
+        roles: [String; 6],
+        original_set: &ValidatorSet,
+        verified_manifest_message: &[u8],
+    ) -> Result<Self, String> {
+        original_set.ensure_valid().map_err(|e| e.to_string())?;
+        if original_set.chain_id != legacy_chain_id
+            || original_set.members.len() != 4
+            || original_set.members.iter().any(|v| v.power != 1)
+            || verified_manifest_message.is_empty()
+            || verified_manifest_message.len() > 4096
+        {
+            return Err("invalid rehearsal configuration".into());
+        }
+        let validator_addresses: Vec<String> = original_set
+            .members
+            .iter()
+            .map(|v| {
+                let key: [u8; 32] = hex::decode(&v.public_key)
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "bad validator key length".to_string())?;
+                Ok(address::from_public_key(&key))
+            })
+            .collect::<Result<_, String>>()?;
+        let validators = validator_addresses
+            .try_into()
+            .map_err(|_| "bad validator count".to_string())?;
+        let mut state = MonetaryState::new(legacy_chain_id, genesis_ms, roles, validators)
+            .map_err(|e| format!("invalid M-01 genesis: {e:?}"))?;
+        let mut domain = b"SPIDER/M01/REHEARSAL-DOMAIN/V1\0".to_vec();
+        codec::push_str(&mut domain, &state.state_root());
+        codec::push_str(&mut domain, &original_set.hash());
+        codec::push_bytes(&mut domain, verified_manifest_message);
+        let chain_id = format!("{MAINNET_PREFIX}{}", codec::hex_hash(&domain));
+        state
+            .bind_rehearsal(chain_id.clone())
+            .map_err(|e| format!("{e:?}"))?;
+        let mut genesis = b"SPIDER/M01/REHEARSAL-GENESIS/V1\0".to_vec();
+        codec::push_str(&mut genesis, &chain_id);
+        codec::push_str(&mut genesis, &state.state_root());
+        let tip = codec::hex_hash(&genesis);
+        let set = ValidatorSet::new(chain_id, tip.clone(), original_set.members.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(Self { state, set, tip })
+    }
+    pub fn state(&self) -> &MonetaryState {
+        &self.state
+    }
+    pub fn validator_set(&self) -> &ValidatorSet {
+        &self.set
+    }
+    pub fn tip(&self) -> &str {
+        &self.tip
+    }
+
+    pub fn checkpoint(&self) -> ReplayCheckpoint {
+        ReplayCheckpoint {
+            chain_id: self.set.chain_id.clone(),
+            genesis_hash: self.set.genesis_hash.clone(),
+            height: self.state.height(),
+            tip: self.tip.clone(),
+            state_root: self.state.state_root(),
+        }
+    }
+
+    /// Offline recovery from independently pinned final commitment. Any bad
+    /// record or mismatch leaves the caller's original state untouched.
+    pub fn replay_checked(
+        &mut self,
+        records: &[FinalityEvidence],
+        trusted_max_ms: u64,
+        expected: &ReplayCheckpoint,
+    ) -> Result<(), String> {
+        let start = self.checkpoint();
+        if records.len() > 1024
+            || expected.chain_id != start.chain_id
+            || expected.genesis_hash != start.genesis_hash
+            || start.height.checked_add(records.len() as u64) != Some(expected.height)
+            || trusted_max_ms < self.state.timestamp_ms()
+        {
+            return Err("invalid rehearsal checkpoint scope or length".into());
+        }
+        let mut next = self.clone();
+        for record in records {
+            next.apply_evidence(record, trusted_max_ms)?;
+        }
+        if &next.checkpoint() != expected {
+            return Err("rehearsal checkpoint commitment mismatch".into());
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Recompute state without mutating it; also usable before voting in a future adapter.
+    pub fn verify_block(
+        &self,
+        block: &Block,
+        trusted_max_ms: u64,
+    ) -> Result<MonetaryState, String> {
+        if block.transactions.len() > MAX_TXS
+            || block.identity.is_some()
+            || self.state.height().checked_add(1) != Some(block.height)
+            || block.prev_hash != self.tip
+            || block.timestamp_ms < self.state.timestamp_ms()
+            || block.timestamp_ms > trusted_max_ms
+            || block.timestamp_ms - self.state.timestamp_ms() > MAX_STEP_MS
+        {
+            return Err("invalid rehearsal height, parent, scope or time".into());
+        }
+        // Bound strings before hashing untrusted transfers.
+        for tx in &block.transactions {
+            let p = &tx.payload;
+            if p.chain_id != self.set.chain_id
+                || p.sender.len() > 90
+                || p.recipient.len() > 90
+                || p.asset_id != crate::SPD
+                || tx.public_key.len() != 64
+                || tx.signature.len() != 128
+            {
+                return Err("invalid rehearsal transaction encoding/domain".into());
+            }
+        }
+        if block.transactions_root != transaction_root(&block.transactions)
+            || block.state_root.len() != 64
+            || block.hash.len() != 64
+            || block.hash != block.calculate_hash()
+        {
+            return Err("invalid rehearsal block commitment".into());
+        }
+        let mut next = self.state.clone();
+        next.apply_candidate(block.height, block.timestamp_ms, &block.transactions)
+            .map_err(|e| format!("M-01 transition rejected: {e:?}"))?;
+        if next.state_root() != block.state_root {
+            return Err("M-01 state root mismatch".into());
+        }
+        Ok(next)
+    }
+
+    /// Independent pre-vote monetary validation; does not sign or commit.
+    pub fn verify_proposal(
+        &self,
+        proposal: &SignedProposal,
+        trusted_max_ms: u64,
+    ) -> Result<MonetaryState, String> {
+        if proposal.round != 0 {
+            return Err("rehearsal supports round zero only".into());
+        }
+        let next = self.verify_block(&proposal.block, trusted_max_ms)?;
+        proposal.verify(&self.set).map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    /// Both signed quorums and exact monetary execution are mandatory.
+    /// No live finality or persistent commit is provided by this method.
+    pub fn apply_evidence(
+        &mut self,
+        evidence: &FinalityEvidence,
+        trusted_max_ms: u64,
+    ) -> Result<(), String> {
+        // No view-change safety proof for this adapter; only round zero is allowed.
+        if evidence.proposal.round != 0 || !evidence.view_changes.is_empty() {
+            return Err("rehearsal supports round zero only".into());
+        }
+        let next = self.verify_proposal(&evidence.proposal, trusted_max_ms)?;
+        evidence.verify_certificate(&self.set)?;
+        self.tip = evidence.proposal.block.hash.clone();
+        self.state = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bft_phase2::{Ballot, Phase2Quorum, Phase2Vote},
+        bft_proposal::SignedProposal,
+        consensus::{Validator, VoteStep},
+        crypto,
+        monetary_engine::expected_chain_id,
+        tx::Transfer,
+        BASE_TRANSFER_GAS, SPD,
+    };
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+    const START: u64 = 1_800_000_000_000;
+    fn key(i: u8) -> SigningKey {
+        SigningKey::from_bytes(&[i; 32])
+    }
+    fn addr(i: u8) -> String {
+        address::from_public_key(&key(i).verifying_key().to_bytes())
+    }
+    fn model() -> (MonetaryReplay, BTreeMap<String, SigningKey>) {
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let keys: BTreeMap<_, _> = (11..15)
+            .map(|i| {
+                let k = key(i);
+                (hex::encode(k.verifying_key().to_bytes()), k)
+            })
+            .collect();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        (
+            MonetaryReplay::new(legacy, START, roles, &set, b"disposable unit-test manifest")
+                .unwrap(),
+            keys,
+        )
+    }
+    fn sign_block(
+        m: &MonetaryReplay,
+        keys: &BTreeMap<String, SigningKey>,
+        block: Block,
+    ) -> FinalityEvidence {
+        sign_block_for_set(m.validator_set(), keys, block)
+    }
+    fn sign_block_for_set(
+        set: &ValidatorSet,
+        keys: &BTreeMap<String, SigningKey>,
+        block: Block,
+    ) -> FinalityEvidence {
+        let height = block.height;
+        let proposer = crate::bft_rounds::proposer(set, height, 0).unwrap();
+        let common = |domain: &[u8]| {
+            let mut b = domain.to_vec();
+            codec::push_str(&mut b, &set.chain_id);
+            codec::push_str(&mut b, &set.genesis_hash);
+            codec::push_str(&mut b, &set.hash());
+            codec::push_u64(&mut b, height);
+            codec::push_u64(&mut b, 0);
+            b
+        };
+        let mut preimage = common(b"SPIDER/BFT/PROPOSAL/V1\0");
+        codec::push_str(&mut preimage, &proposer);
+        codec::push_str(&mut preimage, &block.hash);
+        let signature = hex::encode(crypto::sign(&keys[&proposer], &preimage));
+        let quorum = |step: VoteStep, code: u8| Phase2Quorum {
+            votes: keys
+                .iter()
+                .take(3)
+                .map(|(signer, key)| {
+                    let mut preimage = common(b"SPIDER/BFT/PHASE2/VOTE/V1\0");
+                    codec::push_u8(&mut preimage, code);
+                    codec::push_u8(&mut preimage, 1);
+                    codec::push_str(&mut preimage, &block.hash);
+                    codec::push_str(&mut preimage, signer);
+                    Phase2Vote {
+                        chain_id: set.chain_id.clone(),
+                        genesis_hash: set.genesis_hash.clone(),
+                        validator_set_hash: set.hash(),
+                        height,
+                        round: 0,
+                        step,
+                        target: Ballot::Block(block.hash.clone()),
+                        signer: signer.clone(),
+                        signature: hex::encode(crypto::sign(key, &preimage)),
+                    }
+                })
+                .collect(),
+        };
+        let prevotes = quorum(VoteStep::Prevote, 1);
+        let precommits = quorum(VoteStep::Precommit, 2);
+        FinalityEvidence {
+            proposal: SignedProposal {
+                chain_id: set.chain_id.clone(),
+                genesis_hash: set.genesis_hash.clone(),
+                validator_set_hash: set.hash(),
+                height,
+                round: 0,
+                proposer,
+                block,
+                signature,
+            },
+            prevotes,
+            precommits,
+            view_changes: vec![],
+        }
+    }
+    fn next_block(m: &MonetaryReplay, transactions: Vec<crate::tx::SignedTransfer>) -> Block {
+        let height = m.state().height() + 1;
+        let timestamp_ms = m.state().timestamp_ms() + 1000;
+        let mut next = m.state().clone();
+        next.apply_candidate(height, timestamp_ms, &transactions)
+            .unwrap();
+        let mut b = Block {
+            height,
+            prev_hash: m.tip().to_owned(),
+            timestamp_ms,
+            transactions_root: transaction_root(&transactions),
+            transactions,
+            state_root: next.state_root(),
+            hash: String::new(),
+            identity: None,
+        };
+        b.hash = b.calculate_hash();
+        b
+    }
+    #[test]
+    fn signed_multiheight_recovery_is_atomic_and_pinned() {
+        let (mut m, keys) = model();
+        let genesis = m.checkpoint();
+        let transfer = Transfer {
+            chain_id: m.state().chain_id().to_owned(),
+            sender: addr(1),
+            recipient: addr(20),
+            asset_id: SPD.to_owned(),
+            amount: 100,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 10,
+        }
+        .sign(&key(1));
+        let a = sign_block(&m, &keys, next_block(&m, vec![transfer]));
+        let mut reference = m.clone();
+        reference.apply_evidence(&a, START + 3000).unwrap();
+        let b = sign_block(&reference, &keys, next_block(&reference, vec![]));
+        reference.apply_evidence(&b, START + 3000).unwrap();
+        let expected = reference.checkpoint();
+        assert_eq!(expected.height, 2);
+        assert_eq!(reference.state().balance(&addr(20)), 100);
+        assert_eq!(reference.state().nonce(&addr(1)), 1);
+        assert!(m
+            .replay_checked(&[a.clone()], START + 3000, &expected)
+            .is_err());
+        assert_eq!(m.checkpoint(), genesis);
+        let mut invalid = b.clone();
+        invalid.precommits.votes.pop();
+        assert!(m
+            .replay_checked(&[a.clone(), invalid], START + 3000, &expected)
+            .is_err());
+        assert_eq!(m.checkpoint(), genesis);
+        let mut wrong_pin = expected.clone();
+        wrong_pin.state_root = "00".repeat(32);
+        assert!(m
+            .replay_checked(&[a.clone(), b.clone()], START + 3000, &wrong_pin)
+            .is_err());
+        assert_eq!(m.checkpoint(), genesis);
+        m.replay_checked(&[a, b], START + 3000, &expected).unwrap();
+        assert_eq!(m.checkpoint(), expected);
+        assert_eq!(m.state().issued(), crate::monetary_policy::GENESIS_SUPPLY);
+    }
+    #[test]
+    fn combined_security_certificate_rejects_missing_approvals_and_short_quorum() {
+        use crate::secured_replay::{SecuredEvidence, SecuredReplay, SecurityBatch};
+        use crate::security_rehearsal::{Approval, DraftPolicy};
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let policy = DraftPolicy {
+            minimum_bond: 100_000,
+            unbond_blocks: 3,
+            slash_bps: 2500,
+            treasury_threshold: 2,
+            treasury_signers: (21..24)
+                .map(|i| hex::encode(key(i).verifying_key().to_bytes()))
+                .collect(),
+        };
+        let mut m =
+            SecuredReplay::new(legacy, START, roles, &set, b"test manifest only", policy).unwrap();
+        let now = START + 1000;
+        let tx = Transfer {
+            chain_id: m.validator_set().chain_id.clone(),
+            sender: addr(2),
+            recipient: addr(20),
+            asset_id: SPD.into(),
+            amount: 100,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 10,
+        }
+        .sign(&key(2));
+        assert!(m
+            .candidate(
+                now,
+                vec![tx.clone()],
+                &SecurityBatch {
+                    approvals: vec![vec![]],
+                    ..Default::default()
+                },
+                now
+            )
+            .is_err());
+        let message = m.state().treasury_message(&tx);
+        let approvals = (21..23)
+            .map(|i| Approval {
+                signer: hex::encode(key(i).verifying_key().to_bytes()),
+                signature: hex::encode(crypto::sign(&key(i), &message)),
+            })
+            .collect();
+        let batch = SecurityBatch {
+            approvals: vec![approvals],
+            ..Default::default()
+        };
+        let block = m.candidate(now, vec![tx], &batch, now).unwrap();
+        let evidence = SecuredEvidence {
+            certificate: sign_block_for_set(m.validator_set(), &keys, block),
+            security: batch,
+        };
+        let initial = m.checkpoint();
+        m.check_proposal(&evidence.certificate.proposal, &evidence.security, now)
+            .unwrap();
+        let mut altered = evidence.clone();
+        altered.security.approvals[0].reverse();
+        assert!(m.commit(&altered, now).is_err());
+        let mut short = evidence.clone();
+        short.certificate.precommits.votes.pop();
+        assert!(m.commit(&short, now).is_err());
+        assert_eq!(m.checkpoint(), initial);
+        m.commit(&evidence, now).unwrap();
+        assert_eq!(m.state().money().balance(&addr(20)), 100);
+        assert!(m.commit(&evidence, now).is_err());
+    }
+    #[test]
+    fn journal_durable_reopen_and_fail_closed() {
+        use crate::monetary_journal::MonetaryJournal;
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let (m, keys) = model();
+        let genesis = m.checkpoint();
+        let path = std::env::temp_dir().join(format!(
+            "m01-journal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        let mut journal = MonetaryJournal::open(&path, m.clone(), START + 3000, &genesis).unwrap();
+        assert!(MonetaryJournal::open(&path, m.clone(), START + 3000, &genesis).is_err());
+        let a = sign_block(&m, &keys, next_block(&m, vec![]));
+        journal.check_proposal(&a.proposal, START + 3000).unwrap();
+        let mut bad = a.clone();
+        bad.precommits.votes.pop();
+        assert!(journal.commit(&bad, START + 3000).is_err());
+        assert_eq!(journal.checkpoint().unwrap(), genesis);
+        let pin = journal.commit(&a, START + 3000).unwrap();
+        assert_eq!(pin.height, 1);
+        assert!(journal.commit(&a, START + 3000).is_err());
+        drop(journal);
+        assert!(MonetaryJournal::open(&path, m.clone(), START + 3000, &genesis).is_err());
+        let recovered = MonetaryJournal::open(&path, m.clone(), START + 3000, &pin).unwrap();
+        assert_eq!(recovered.checkpoint().unwrap(), pin);
+        drop(recovered);
+        fs::write(path.join("PENDING"), b"partial").unwrap();
+        assert!(MonetaryJournal::open(&path, m.clone(), START + 3000, &pin).is_err());
+        fs::remove_file(path.join("PENDING")).unwrap();
+        fs::remove_file(path.join("00000000000000000001.json")).unwrap();
+        assert!(MonetaryJournal::open(&path, m, START + 3000, &pin).is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn secured_reactor_durable_votes_and_certified_recovery() {
+        use crate::secured_reactor::SecuredReactor;
+        use crate::secured_replay::{SecuredEvidence, SecuredReplay, SecurityBatch};
+        use crate::security_rehearsal::DraftPolicy;
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let policy = DraftPolicy {
+            minimum_bond: 100_000,
+            unbond_blocks: 3,
+            slash_bps: 2500,
+            treasury_threshold: 2,
+            treasury_signers: (21..24)
+                .map(|i| hex::encode(key(i).verifying_key().to_bytes()))
+                .collect(),
+        };
+        let genesis = SecuredReplay::new(
+            legacy,
+            START,
+            roles,
+            &set,
+            b"durable rehearsal test manifest",
+            policy,
+        )
+        .unwrap();
+        let initial = genesis.checkpoint();
+        let root = std::env::temp_dir().join(format!(
+            "secured-reactor-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let paths: Vec<_> = (0..4).map(|i| root.join(i.to_string())).collect();
+        let keys: Vec<_> = genesis
+            .validator_set()
+            .members
+            .iter()
+            .map(|v| keys[&v.public_key].to_bytes())
+            .collect();
+        let now = START + 3000;
+        let mut nodes: Vec<_> = paths
+            .iter()
+            .zip(&keys)
+            .map(|(path, k)| {
+                SecuredReactor::initialize(path, genesis.clone(), SigningKey::from_bytes(k), now)
+                    .unwrap()
+            })
+            .collect();
+        assert!(SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &initial
+        )
+        .is_err());
+        let tx = Transfer {
+            chain_id: genesis.validator_set().chain_id.clone(),
+            sender: addr(1),
+            recipient: addr(20),
+            asset_id: SPD.into(),
+            amount: 100,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 10,
+        }
+        .sign(&key(1));
+        let candidate = nodes[0]
+            .propose(
+                START + 1000,
+                vec![tx],
+                SecurityBatch {
+                    approvals: vec![vec![]],
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let mut tampered = candidate.clone();
+        tampered.security.approvals.clear();
+        assert!(nodes[1].prevote(&tampered, now).is_err());
+        let prevotes = Phase2Quorum {
+            votes: nodes
+                .iter_mut()
+                .take(3)
+                .map(|n| n.prevote(&candidate, now).unwrap())
+                .collect(),
+        };
+        // Restart after prevote, before precommit, recovering exactly the same vote.
+        let first = nodes.remove(0);
+        drop(first);
+        let mut reopened = SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &initial,
+        )
+        .unwrap();
+        let (pv, pc) = reopened.recover_votes(now).unwrap();
+        assert_eq!(pv, Some(prevotes.votes[0].clone()));
+        assert!(pc.is_none());
+        nodes.insert(0, reopened);
+        let mut short = prevotes.clone();
+        short.votes.pop();
+        assert!(nodes[0].precommit(&candidate, &short, now).is_err());
+        let precommits = Phase2Quorum {
+            votes: nodes
+                .iter_mut()
+                .take(3)
+                .map(|n| n.precommit(&candidate, &prevotes, now).unwrap())
+                .collect(),
+        };
+        let first = nodes.remove(0);
+        drop(first);
+        let mut reopened = SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &initial,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.recover_votes(now).unwrap().1,
+            Some(precommits.votes[0].clone())
+        );
+        nodes.insert(0, reopened);
+        let evidence = SecuredEvidence {
+            certificate: FinalityEvidence {
+                proposal: candidate.proposal,
+                prevotes,
+                precommits,
+                view_changes: vec![],
+            },
+            security: candidate.security,
+        };
+        let mut invalid = evidence.clone();
+        invalid.certificate.precommits.votes.pop();
+        assert!(nodes[0].finalize(&invalid, now).is_err());
+        assert_eq!(nodes[0].checkpoint().unwrap(), initial);
+        let pin = nodes[0].finalize(&evidence, now).unwrap();
+        for node in nodes.iter_mut().skip(1) {
+            assert_eq!(node.finalize(&evidence, now).unwrap(), pin);
+        }
+        // The next leader is member 1. A second certified block must follow the first.
+        let next = nodes[1]
+            .propose(START + 2000, vec![], SecurityBatch::default(), now)
+            .unwrap();
+        let prevotes = Phase2Quorum {
+            votes: nodes
+                .iter_mut()
+                .take(3)
+                .map(|n| n.prevote(&next, now).unwrap())
+                .collect(),
+        };
+        let precommits = Phase2Quorum {
+            votes: nodes
+                .iter_mut()
+                .take(3)
+                .map(|n| n.precommit(&next, &prevotes, now).unwrap())
+                .collect(),
+        };
+        let second = SecuredEvidence {
+            certificate: FinalityEvidence {
+                proposal: next.proposal,
+                prevotes,
+                precommits,
+                view_changes: vec![],
+            },
+            security: next.security,
+        };
+        let final_pin = nodes[0].finalize(&second, now).unwrap();
+        assert_eq!(final_pin.height, 2);
+        for node in nodes.iter_mut().skip(1) {
+            assert_eq!(node.finalize(&second, now).unwrap(), final_pin);
+        }
+        drop(nodes);
+        // Crash before publication: the complete pending evidence is recovered only with the trusted pin.
+        let journal = paths[0].join("journal");
+        let second_file = journal.join("00000000000000000002.json");
+        fs::rename(&second_file, journal.join("PENDING")).unwrap();
+        assert!(SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &pin
+        )
+        .is_err());
+        let recovered = SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &final_pin,
+        )
+        .unwrap();
+        assert_eq!(recovered.checkpoint().unwrap(), final_pin);
+        assert!(second_file.is_file());
+        assert!(!journal.join("PENDING").exists());
+        drop(recovered);
+        // Crash after hard-link publication, before removing PENDING.
+        fs::hard_link(&second_file, journal.join("PENDING")).unwrap();
+        drop(
+            SecuredReactor::open(
+                &paths[0],
+                genesis.clone(),
+                SigningKey::from_bytes(&keys[0]),
+                now,
+                &final_pin,
+            )
+            .unwrap(),
+        );
+        assert!(!journal.join("PENDING").exists());
+        fs::write(journal.join("PENDING"), b"partial").unwrap();
+        assert!(SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &final_pin
+        )
+        .is_err());
+        fs::remove_file(journal.join("PENDING")).unwrap();
+        fs::remove_file(&second_file).unwrap();
+        assert!(SecuredReactor::open(
+            &paths[0],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[0]),
+            now,
+            &final_pin
+        )
+        .is_err());
+        // Missing signer metadata never silently initializes a new signer on reopen.
+        fs::remove_file(paths[1].join("signer/identity.json")).unwrap();
+        assert!(SecuredReactor::open(
+            &paths[1],
+            genesis,
+            SigningKey::from_bytes(&keys[1]),
+            now,
+            &final_pin
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

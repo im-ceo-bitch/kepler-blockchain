@@ -118,6 +118,29 @@ pub(crate) fn state_root(
     codec::hex_hash(&b)
 }
 
+/// Reserved namespace for an offline, fixed-supply native SPD genesis candidate.
+/// The suffix commits to the exact genesis state and timestamp; legacy networks
+/// retain their existing signing and genesis formats.
+pub const PRIVATE_SPD_PREFIX: &str = "spider-private-spd-v1-";
+
+pub fn private_spd_chain_id(timestamp_ms: u64, genesis_root: &str) -> String {
+    let mut bytes = b"SPIDER/PRIVATE-SPD/GENESIS-DOMAIN/V1\0".to_vec();
+    codec::push_u64(&mut bytes, timestamp_ms);
+    codec::push_str(&mut bytes, genesis_root);
+    format!("{}{}", PRIVATE_SPD_PREFIX, codec::hex_hash(&bytes))
+}
+
+pub fn mainnet_chain_id(timestamp_ms: u64, genesis_root: &str) -> String {
+    let mut bytes = b"SPIDER/MAINNET/GENESIS-DOMAIN/V1\0".to_vec();
+    codec::push_u64(&mut bytes, timestamp_ms);
+    codec::push_str(&mut bytes, genesis_root);
+    format!(
+        "{}{}",
+        crate::monetary_policy::MAINNET_PREFIX,
+        codec::hex_hash(&bytes)
+    )
+}
+
 impl Ledger {
     pub fn from_genesis(genesis: Genesis) -> Result<Self, LedgerError> {
         if genesis.chain_id.trim().is_empty() || genesis.assets.is_empty() {
@@ -160,6 +183,40 @@ impl Ledger {
             return Err(LedgerError::BadGenesis);
         }
         let genesis_root = state_root(&assets, &genesis.accounts, 0);
+        if genesis.chain_id.starts_with(PRIVATE_SPD_PREFIX)
+            && (genesis.timestamp_ms == 0
+                || assets.len() != 1
+                || assets[SPD].decimals != crate::SPD_DECIMALS
+                || assets[SPD].initial_supply == 0
+                || genesis
+                    .accounts
+                    .values()
+                    .any(|account| account.balances.len() != 1 || account.balance(SPD) == 0)
+                || genesis.chain_id != private_spd_chain_id(genesis.timestamp_ms, &genesis_root))
+        {
+            return Err(LedgerError::BadGenesis);
+        }
+        if genesis
+            .chain_id
+            .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+        {
+            let mut actual: Vec<u64> = genesis.accounts.values().map(|a| a.balance(SPD)).collect();
+            actual.sort_unstable();
+            let mut expected: Vec<u64> = (0..6)
+                .map(crate::monetary_policy::allocation_amount)
+                .collect();
+            expected.sort_unstable();
+            if genesis.timestamp_ms == 0
+                || assets.len() != 1
+                || assets[SPD].decimals != crate::SPD_DECIMALS
+                || assets[SPD].initial_supply != crate::monetary_policy::GENESIS_SUPPLY
+                || genesis.accounts.values().any(|a| a.balances.len() != 1)
+                || actual != expected
+                || genesis.chain_id != mainnet_chain_id(genesis.timestamp_ms, &genesis_root)
+            {
+                return Err(LedgerError::BadGenesis);
+            }
+        }
         let mut fingerprint = b"SPIDER/GENESIS/V1\0".to_vec();
         codec::push_str(&mut fingerprint, &genesis.chain_id);
         codec::push_u64(&mut fingerprint, genesis.timestamp_ms);
@@ -229,6 +286,30 @@ impl Ledger {
         state_root(&self.assets, &self.accounts, self.fee_pool_spd)
     }
 
+    /// Check fixed-supply native SPD conservation, including accumulated fees.
+    fn check_private_spd_supply(&self) -> Result<(), LedgerError> {
+        if !self.chain_id.starts_with(PRIVATE_SPD_PREFIX) {
+            return Ok(());
+        }
+        let asset = self.assets.get(SPD).ok_or(LedgerError::InvalidBlock)?;
+        if self.assets.len() != 1 || asset.decimals != crate::SPD_DECIMALS {
+            return Err(LedgerError::InvalidBlock);
+        }
+        let mut total = self.fee_pool_spd;
+        for account in self.accounts.values() {
+            if account.balances.keys().any(|key| key != SPD) {
+                return Err(LedgerError::InvalidBlock);
+            }
+            total = total
+                .checked_add(account.balance(SPD))
+                .ok_or(LedgerError::ArithmeticOverflow)?;
+        }
+        if total != asset.initial_supply {
+            return Err(LedgerError::InvalidBlock);
+        }
+        Ok(())
+    }
+
     pub fn apply_transfer(
         &mut self,
         signed: &SignedTransfer,
@@ -237,6 +318,7 @@ impl Ledger {
         // Entire transition is atomic, including fee collection and receiver credit.
         let mut staged = self.clone();
         let fee = staged.apply_transfer_in_place(signed, next_height)?;
+        staged.check_private_spd_supply()?;
         *self = staged;
         Ok(fee)
     }
@@ -246,6 +328,12 @@ impl Ledger {
         signed: &SignedTransfer,
         next_height: u64,
     ) -> Result<u64, LedgerError> {
+        if self
+            .chain_id
+            .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+        {
+            return Err(LedgerError::InvalidBlock);
+        }
         let p = &signed.payload;
         if p.chain_id != self.chain_id {
             return Err(LedgerError::WrongChain);
@@ -316,6 +404,12 @@ impl Ledger {
         operations: Vec<crate::identity::SignedOperation>,
         timestamp_ms: u64,
     ) -> Result<Block, LedgerError> {
+        if self
+            .chain_id
+            .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+        {
+            return Err(LedgerError::InvalidBlock);
+        }
         self.check_identity_cache()?;
         if let Some(prev) = self.blocks.last() {
             if timestamp_ms < prev.timestamp_ms {
@@ -330,6 +424,7 @@ impl Ledger {
         for tx in &txs {
             staged.apply_transfer_in_place(tx, height)?;
         }
+        staged.check_private_spd_supply()?;
         let identity = match staged.identity_registry.as_mut() {
             Some(registry) => Some(
                 crate::identity::commitment::IdentitySection::execute(registry, height, operations)
@@ -358,6 +453,12 @@ impl Ledger {
 
     /// Verify all transfers and roots independently before committing the block atomically.
     pub fn apply_block(&mut self, block: Block) -> Result<(), LedgerError> {
+        if self
+            .chain_id
+            .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+        {
+            return Err(LedgerError::InvalidBlock);
+        }
         self.check_identity_cache()?;
         let expected_prev = self
             .blocks
@@ -383,6 +484,7 @@ impl Ledger {
         for tx in &block.transactions {
             staged.apply_transfer_in_place(tx, block.height)?;
         }
+        staged.check_private_spd_supply()?;
         if staged.state_root() != block.state_root {
             return Err(LedgerError::InvalidBlock);
         }
@@ -396,5 +498,86 @@ impl Ledger {
         staged.blocks.push(block);
         *self = staged;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod private_spd_tests {
+    use super::*;
+    use crate::tx::Transfer;
+    use ed25519_dalek::SigningKey;
+
+    fn candidate(timestamp: u64) -> (Genesis, SigningKey, String) {
+        let owner = SigningKey::from_bytes(&[0x81; 32]);
+        let receiver = SigningKey::from_bytes(&[0x82; 32]);
+        let from = address::from_public_key(&owner.verifying_key().to_bytes());
+        let to = address::from_public_key(&receiver.verifying_key().to_bytes());
+        let asset = Asset {
+            id: SPD.into(),
+            decimals: crate::SPD_DECIMALS,
+            initial_supply: 1_000_000_000,
+        };
+        let accounts = BTreeMap::from([(
+            from,
+            Account {
+                nonce: 0,
+                balances: BTreeMap::from([(SPD.into(), asset.initial_supply)]),
+            },
+        )]);
+        let root = state_root(&BTreeMap::from([(SPD.into(), asset.clone())]), &accounts, 0);
+        (
+            Genesis {
+                chain_id: private_spd_chain_id(timestamp, &root),
+                timestamp_ms: timestamp,
+                assets: vec![asset],
+                accounts,
+            },
+            owner,
+            to,
+        )
+    }
+
+    #[test]
+    fn genesis_commitment_and_supply_conservation() {
+        let (genesis, key, to) = candidate(1800000000000);
+        let mut ledger = Ledger::from_genesis(genesis.clone()).unwrap();
+        let from = address::from_public_key(&key.verifying_key().to_bytes());
+        let tx = Transfer {
+            chain_id: genesis.chain_id.clone(),
+            sender: from.clone(),
+            recipient: to.clone(),
+            asset_id: SPD.into(),
+            amount: 123,
+            nonce: 0,
+            gas_limit: BASE_TRANSFER_GAS,
+            max_fee_per_gas: 1,
+            expiry_height: 10,
+        }
+        .sign(&key);
+        let mut other = Ledger::from_genesis(candidate(1800000000001).0).unwrap();
+        assert_eq!(other.apply_transfer(&tx, 1), Err(LedgerError::WrongChain));
+        let block = ledger.make_block(vec![tx], 1800000000001).unwrap();
+        ledger.apply_block(block).unwrap();
+        assert_eq!(
+            ledger.balance(&from, SPD) + ledger.balance(&to, SPD) + ledger.fee_pool_spd,
+            1_000_000_000
+        );
+        let mut bad = genesis.clone();
+        bad.timestamp_ms += 1;
+        assert!(matches!(
+            Ledger::from_genesis(bad),
+            Err(LedgerError::BadGenesis)
+        ));
+        let mut bad = genesis;
+        bad.assets[0].decimals = 8;
+        assert!(matches!(
+            Ledger::from_genesis(bad),
+            Err(LedgerError::BadGenesis)
+        ));
+        ledger.fee_pool_spd += 1;
+        assert_eq!(
+            ledger.check_private_spd_supply(),
+            Err(LedgerError::InvalidBlock)
+        );
     }
 }

@@ -1,0 +1,38 @@
+{
+  "timestamp_ms": 0,
+  "total_supply_atomic": 7499999999250000000,
+  "owner_public_key": "REPLACE_ROOT_PUBLIC_KEY",
+  "treasury_public_key": "REPLACE_TREASURY_PUBLIC_KEY",
+  "allocations": [
+    {
+      "public_key": "REPLACE_COMMUNITY_PUBLIC_KEY",
+      "amount_atomic": 3499999999650000000
+    },
+    {
+      "public_key": "REPLACE_TREASURY_PUBLIC_KEY",
+      "amount_atomic": 1499999999850000000
+    },
+    {
+      "public_key": "REPLACE_TEAM_PUBLIC_KEY",
+      "amount_atomic": 999999999900000000
+    },
+    {
+      "public_key": "REPLACE_FOUNDER_PUBLIC_KEY",
+      "amount_atomic": 499999999950000000
+    },
+    {
+      "public_key": "REPLACE_PARTNERS_PUBLIC_KEY",
+      "amount_atomic": 499999999950000000
+    },
+    {
+      "public_key": "REPLACE_SECURITY_PUBLIC_KEY",
+      "amount_atomic": 499999999950000000
+    }
+  ],
+  "validator_public_keys": [
+    "REPLACE_VALIDATOR_1_PUBLIC_KEY",
+    "REPLACE_VALIDATOR_2_PUBLIC_KEY",
+    "REPLACE_VALIDATOR_3_PUBLIC_KEY",
+    "REPLACE_VALIDATOR_4_PUBLIC_KEY"
+  ]
+}

@@ -99,6 +99,17 @@ impl Drop for DurableStore {
 
 impl DurableStore {
     pub fn open(root: impl AsRef<Path>, expected_genesis: Genesis) -> Result<Self, StorageError> {
+        if expected_genesis
+            .chain_id
+            .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+            || expected_genesis
+                .chain_id
+                .starts_with(crate::ledger::PRIVATE_SPD_PREFIX)
+        {
+            return Err(StorageError::Invalid(
+                "offline SPD candidate: local mutable storage forbidden".into(),
+            ));
+        }
         let root = root.as_ref();
         fs::create_dir_all(root)?;
         let root = fs::canonicalize(root)?;

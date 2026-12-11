@@ -1,0 +1,15 @@
+{
+  "timestamp_ms": 0,
+  "total_supply_atomic": 0,
+  "owner_public_key": "REPLACE_WITH_OWNER_PUBLIC_KEY_HEX",
+  "treasury_public_key": "REPLACE_WITH_TREASURY_PUBLIC_KEY_HEX",
+  "allocations": [
+    {"public_key": "REPLACE_WITH_TREASURY_PUBLIC_KEY_HEX", "amount_atomic": 0}
+  ],
+  "validator_public_keys": [
+    "REPLACE_WITH_VALIDATOR_1_PUBLIC_KEY_HEX",
+    "REPLACE_WITH_VALIDATOR_2_PUBLIC_KEY_HEX",
+    "REPLACE_WITH_VALIDATOR_3_PUBLIC_KEY_HEX",
+    "REPLACE_WITH_VALIDATOR_4_PUBLIC_KEY_HEX"
+  ]
+}

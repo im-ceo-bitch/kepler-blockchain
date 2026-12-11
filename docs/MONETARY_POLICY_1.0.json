@@ -1,0 +1,94 @@
+{
+  "protocol": "Spyder Monetary Protocol 1.0",
+  "model": "M-01",
+  "status": "APPROVED_POLICY_NOT_ACTIVATED",
+  "network": "Spyder Internal Mainnet",
+  "asset": "SPD",
+  "decimals": 9,
+  "max_supply_atomic": "9999999999000000000",
+  "genesis_supply_atomic": "7499999999250000000",
+  "validator_reserve_atomic": "2499999999750000000",
+  "genesis_allocations": [
+    {
+      "role": "community",
+      "percent_of_max": 35,
+      "amount_atomic": "3499999999650000000",
+      "vesting_years": 12,
+      "cliff_years": null
+    },
+    {
+      "role": "treasury",
+      "percent_of_max": 15,
+      "amount_atomic": "1499999999850000000",
+      "vesting_years": 12,
+      "cliff_years": null
+    },
+    {
+      "role": "team",
+      "percent_of_max": 10,
+      "amount_atomic": "999999999900000000",
+      "vesting_years": 4,
+      "cliff_years": 1
+    },
+    {
+      "role": "founder",
+      "percent_of_max": 5,
+      "amount_atomic": "499999999950000000",
+      "vesting_years": 6,
+      "cliff_years": 2
+    },
+    {
+      "role": "partners",
+      "percent_of_max": 5,
+      "amount_atomic": "499999999950000000",
+      "vesting_years": 8,
+      "cliff_years": null
+    },
+    {
+      "role": "security",
+      "percent_of_max": 5,
+      "amount_atomic": "499999999950000000",
+      "vesting_years": 10,
+      "cliff_years": null
+    }
+  ],
+  "validator_reward_years": 15,
+  "reward_decay_ratio": [
+    9,
+    10
+  ],
+  "annual_reward_budget_atomic": [
+    "314818295172088717",
+    "283336465654879846",
+    "255002819089391862",
+    "229502537180452675",
+    "206552283462407407",
+    "185897055116166667",
+    "167307349604550001",
+    "150576614644095000",
+    "135518953179685500",
+    "121967057861716950",
+    "109770352075545255",
+    "98793316867990730",
+    "88913985181191657",
+    "80022586663072491",
+    "72020327996765242"
+  ],
+  "fee_percent": {
+    "validators": 90,
+    "treasury": 10,
+    "burn": 0
+  },
+  "arbitrary_mint": false,
+  "activation_allowed": false,
+  "pending": [
+    "on-chain vesting and beneficiary registry",
+    "reward epochs and eligible validator distribution",
+    "staking and slashing",
+    "fee settlement",
+    "treasury multisig and custody",
+    "independent consensus and recovery tests",
+    "wallet and gateway network pinning",
+    "public legal and security review"
+  ]
+}

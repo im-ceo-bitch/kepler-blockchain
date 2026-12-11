@@ -49,3 +49,27 @@ pub mod identity;
 
 // Messenger Block 02: portable, pinned SpiderBFT light verifier.
 pub mod light_node;
+
+pub mod monetary_policy;
+
+// Offline research state transitions; never used for live settlement.
+pub mod monetary_engine;
+
+// Authenticated offline M-01 replay; intentionally not registered with node/RPC.
+pub mod monetary_replay;
+
+// Offline validator offence evidence; no penalty or live integration.
+pub mod security_evidence;
+
+// Local, pinned M-01 rehearsal journal; never exposed through RPC.
+pub mod monetary_journal;
+
+// Isolated Block 02 security rehearsal; not a consensus or RPC entry point.
+pub mod security_rehearsal;
+
+// Combined certificate/security/reward research adapter; not live settlement.
+pub mod secured_replay;
+
+// Durable round-zero rehearsal; not registered with the live node.
+pub mod secured_journal;
+pub mod secured_reactor;

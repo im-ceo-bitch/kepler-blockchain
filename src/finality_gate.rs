@@ -132,6 +132,19 @@ impl FinalityJournal {
         genesis: Genesis,
         set: ValidatorSet,
     ) -> Result<Self, String> {
+        // No real-money certification until the independent release gates are met.
+        if genesis
+            .chain_id
+            .starts_with(crate::ledger::PRIVATE_SPD_PREFIX)
+            || genesis
+                .chain_id
+                .starts_with(crate::monetary_policy::MAINNET_PREFIX)
+        {
+            return Err(
+                "private SPD genesis candidate: live certification disabled pending release review"
+                    .into(),
+            );
+        }
         set.ensure_valid().map_err(|e| e.to_string())?;
         let ledger = Ledger::from_genesis(genesis).map_err(|e| e.to_string())?;
         if ledger.chain_id != set.chain_id || ledger.genesis_hash != set.genesis_hash {

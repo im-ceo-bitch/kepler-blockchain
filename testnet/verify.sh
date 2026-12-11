@@ -14,7 +14,8 @@ cargo fmt --all -- --check
 cargo check --locked --all-targets
 RUST_TEST_THREADS=1 cargo test --locked --all-targets -- --test-threads=1
 cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked --release --bin spider-validator
+cargo build --locked --release --bin spider-validator --bin spider-issuance-check
+python3 testnet/private_spd_gate.py target/release/spider-issuance-check
 mkdir -p node-data
 base_port="${SPIDER_GATE_PORT:-28600}"
 run_dir="node-data/acceptance-$(date +%s)-$$"

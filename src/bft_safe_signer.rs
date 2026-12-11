@@ -626,6 +626,82 @@ impl Phase2SafeSigner {
         }
         Ok(target)
     }
+    /// Reject a restored checkpoint behind a future vote or lock reservation.
+    /// Only round zero is supported by the secured rehearsal backend.
+    pub(crate) fn check_secured_height(&self, next_height: u64) -> Result<(), ConsensusError> {
+        if let Some((height, round)) = self.highest_reserved_slot()? {
+            if height > next_height || round != 0 {
+                return Err(invalid(
+                    "secured signer ahead of checkpoint or unsupported round",
+                ));
+            }
+        }
+        for entry in fs::read_dir(&self.locks)? {
+            let lock = self.read_lock(&entry?.path())?;
+            if lock.height > next_height || lock.round != 0 {
+                return Err(invalid(
+                    "secured lock ahead of checkpoint or unsupported round",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_secured_history(
+        &self,
+        certified_hashes: &[String],
+    ) -> Result<(), ConsensusError> {
+        for entry in fs::read_dir(&self.locks)? {
+            let lock = self.read_lock(&entry?.path())?;
+            if lock.height == 0 {
+                return Err(invalid("invalid zero-height lock"));
+            }
+            if lock.height <= certified_hashes.len() as u64
+                && certified_hashes[(lock.height - 1) as usize] != lock.block_hash
+            {
+                return Err(invalid("local lock conflicts with certified history"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_secured_reservation(&self, height: u64) -> Result<bool, ConsensusError> {
+        Ok(self.reserved(height, 0, "pv")?
+            || self.reserved(height, 0, "pc")?
+            || self.replay_locks(height)?.is_some())
+    }
+
+    pub(crate) fn sign_secured_proposal(
+        &self,
+        replay: &crate::secured_replay::SecuredReplay,
+        timestamp_ms: u64,
+        transactions: Vec<crate::tx::SignedTransfer>,
+        batch: &crate::secured_replay::SecurityBatch,
+        trusted_max_ms: u64,
+    ) -> Result<crate::bft_proposal::SignedProposal, String> {
+        if self.set.hash() != replay.validator_set().hash() {
+            return Err("secured signer domain mismatch".into());
+        }
+        let height = replay
+            .checkpoint()
+            .height
+            .checked_add(1)
+            .ok_or("height overflow")?;
+        self.check_secured_height(height)
+            .map_err(|e| e.to_string())?;
+        let guard = crate::consensus::VoteGuard::open(self.root.join("secured-proposals"))
+            .map_err(|e| e.to_string())?;
+        crate::bft_proposal::SignedProposal::sign_secured(
+            replay,
+            &self.key,
+            &guard,
+            timestamp_ms,
+            transactions,
+            batch,
+            trusted_max_ms,
+        )
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
