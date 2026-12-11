@@ -627,10 +627,17 @@ impl Phase2SafeSigner {
         Ok(target)
     }
     /// Reject a restored checkpoint behind a future vote or lock reservation.
-    /// Only round zero is supported by the secured rehearsal backend.
-    pub(crate) fn check_secured_height(&self, next_height: u64) -> Result<(), ConsensusError> {
+    /// Bounded conservative secured rehearsal rounds.
+    pub(crate) fn check_secured_height(
+        &self,
+        next_height: u64,
+        active_round: u32,
+    ) -> Result<(), ConsensusError> {
         if let Some((height, round)) = self.highest_reserved_slot()? {
-            if height > next_height || round != 0 {
+            if height > next_height
+                || round > crate::secured_replay::MAX_SECURED_ROUND
+                || (height == next_height && round > active_round)
+            {
                 return Err(invalid(
                     "secured signer ahead of checkpoint or unsupported round",
                 ));
@@ -638,7 +645,10 @@ impl Phase2SafeSigner {
         }
         for entry in fs::read_dir(&self.locks)? {
             let lock = self.read_lock(&entry?.path())?;
-            if lock.height > next_height || lock.round != 0 {
+            if lock.height > next_height
+                || lock.round > crate::secured_replay::MAX_SECURED_ROUND
+                || (lock.height == next_height && lock.round != active_round)
+            {
                 return Err(invalid(
                     "secured lock ahead of checkpoint or unsupported round",
                 ));
@@ -665,9 +675,13 @@ impl Phase2SafeSigner {
         Ok(())
     }
 
-    pub(crate) fn has_secured_reservation(&self, height: u64) -> Result<bool, ConsensusError> {
-        Ok(self.reserved(height, 0, "pv")?
-            || self.reserved(height, 0, "pc")?
+    pub(crate) fn has_secured_reservation(
+        &self,
+        height: u64,
+        round: u32,
+    ) -> Result<bool, ConsensusError> {
+        Ok(self.reserved(height, round, "pv")?
+            || self.reserved(height, round, "pc")?
             || self.replay_locks(height)?.is_some())
     }
 
@@ -678,6 +692,8 @@ impl Phase2SafeSigner {
         transactions: Vec<crate::tx::SignedTransfer>,
         batch: &crate::secured_replay::SecurityBatch,
         trusted_max_ms: u64,
+        round: u32,
+        proofs: &[crate::consensus::TimeoutCertificate],
     ) -> Result<crate::bft_proposal::SignedProposal, String> {
         if self.set.hash() != replay.validator_set().hash() {
             return Err("secured signer domain mismatch".into());
@@ -687,7 +703,7 @@ impl Phase2SafeSigner {
             .height
             .checked_add(1)
             .ok_or("height overflow")?;
-        self.check_secured_height(height)
+        self.check_secured_height(height, round)
             .map_err(|e| e.to_string())?;
         let guard = crate::consensus::VoteGuard::open(self.root.join("secured-proposals"))
             .map_err(|e| e.to_string())?;
@@ -699,7 +715,50 @@ impl Phase2SafeSigner {
             transactions,
             batch,
             trusted_max_ms,
+            round,
+            proofs,
         )
+    }
+
+    /// A timeout is a durable promise not to emit a block prevote in this round.
+    /// Reserving NIL first makes the promise exclusive with a block vote, even
+    /// across restart. No unlock or timeout after a block prevote is allowed.
+    pub(crate) fn secured_timeout(
+        &self,
+        height: u64,
+        round: u32,
+    ) -> Result<crate::consensus::SignedTimeout, ConsensusError> {
+        if round >= crate::secured_replay::MAX_SECURED_ROUND || self.locked_value(height)?.is_some()
+        {
+            return Err(invalid("secured timeout after lock or at round cap"));
+        }
+        self.prevote(height, round, Ballot::Nil, None)?;
+        // A recovered reservation may have survived an interrupted fsync.
+        // Force the existing record and directory durable before releasing timeout.
+        let votes = self.root.join("votes");
+        let reservation = votes.join(format!(
+            "{}-{}-{height:020}-{round:07}-pv.journal",
+            self.set.hash(),
+            self.signer
+        ));
+        disk_sync(&reservation)?;
+        disk_sync(&votes)?;
+        crate::consensus::VoteGuard::open(self.root.join("secured-proposals"))?
+            .timeout(&self.set, &self.key, height, round)
+    }
+
+    pub(crate) fn secured_nil_reserved(
+        &self,
+        height: u64,
+        round: u32,
+        expected_block: &str,
+    ) -> Result<bool, ConsensusError> {
+        if !self.reserved(height, round, "pv")? || self.reserved(height, round, "pc")? {
+            return Ok(false);
+        }
+        Ok(self
+            .recover_prevote(height, round, expected_block)?
+            .is_some_and(|vote| vote.target == Ballot::Nil))
     }
 
     pub fn root(&self) -> &Path {

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,20 @@ class GatewayTest(unittest.TestCase):
                 return resp.status, json.load(resp)
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
+
+    def test_network_capabilities_is_local_devnet_only(self):
+        self.assertEqual(self.call('/v1/network-capabilities', token=False)[0], 401)
+        with patch.object(self.state, 'upstream', side_effect=AssertionError('must be local')):
+            status, info = self.call('/v1/network-capabilities')
+        self.assertEqual(status, 200)
+        self.assertEqual(info['served_chain_id'], 'spider-devnet-1')
+        self.assertIs(info['real_spd'], False)
+        self.assertIsNone(info['mainnet']['chain_id'])
+        for field in ('live_balance_available', 'transfer_enabled', 'live_issuance_authorized'):
+            self.assertIs(info['mainnet'][field], False)
+        self.assertEqual(self.call('/v1/network-capabilities?network=mainnet')[0], 404)
+        self.assertEqual(self.call('/v1/network-capabilities', 'POST', b'{}')[0], 404)
+        self.assertEqual(self.call('/v1/mainnet/accounts/any')[0], 404)
 
     def test_reference_txid_and_verify_signature(self):
         self.assertEqual(gw.transaction_id(TRANSFER), VECTOR['transaction_id'])

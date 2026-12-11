@@ -55,7 +55,11 @@ def ssl_context(*, server: bool, ca: str, cert: str, key: str) -> ssl.SSLContext
     context.load_verify_locations(cafile=ca)
     context.load_cert_chain(certfile=cert, keyfile=key)
     context.verify_mode = ssl.CERT_REQUIRED
-    if not server:
+    if server:
+        # One frame per fresh connection; resumption tickets are unused.
+        # Avoid unread post-handshake tickets on the sending endpoint.
+        context.num_tickets = 0
+    else:
         context.check_hostname = True
     context.options |= ssl.OP_NO_COMPRESSION
     return context
@@ -79,19 +83,32 @@ def read_exact(stream, size: int) -> bytes:
     return bytes(result)
 
 
-def forward_one_frame(source, target) -> int:
+def receive_frame(source) -> tuple[bytes, bytes]:
     header = read_exact(source, 4)
     length = struct.unpack('>I', header)[0]
     if not 1 <= length <= MAX_FRAME:
         raise ValueError('consensus frame outside bounded protocol limits')
-    # Bound memory by streaming the message, not allocating a 4 MiB copy.
+    # Stage a bounded complete frame before exposing it to the next hop.
+    return header, read_exact(source, length)
+
+
+def send_frame(target, frame: tuple[bytes, bytes]) -> int:
+    header, body = frame
     target.sendall(header)
-    remaining = length
-    while remaining:
-        chunk = read_exact(source, min(65536, remaining))
-        target.sendall(chunk)
-        remaining -= len(chunk)
-    return length
+    target.sendall(body)
+    return len(body)
+
+
+def forward_one_frame(source, target) -> int:
+    return send_frame(target, receive_frame(source))
+
+
+def finish_tls(tunnel: ssl.SSLSocket) -> None:
+    # Exchange close_notify instead of dropping a socket with pending TLS
+    # control records. The existing socket timeout bounds this handshake.
+    # This is transport shutdown, not a consensus acknowledgement.
+    with closing(tunnel.unwrap()):
+        pass
 
 
 class Relay:
@@ -124,16 +141,21 @@ class Relay:
                 with self.context.wrap_socket(client, server_side=True) as tunnel:
                     tunnel.settimeout(FRAME_TIMEOUT)
                     verify_peer(tunnel, self.allow_pins)
+                    frame = receive_frame(tunnel)
                     with closing(socket.create_connection(self.forward, CONNECT_TIMEOUT)) as target:
                         target.settimeout(FRAME_TIMEOUT)
-                        forward_one_frame(tunnel, target)
+                        send_frame(target, frame)
+                        target.shutdown(socket.SHUT_WR)
+                    finish_tls(tunnel)
             else:
+                frame = receive_frame(client)
                 with closing(socket.create_connection(self.forward, CONNECT_TIMEOUT)) as remote:
                     remote.settimeout(FRAME_TIMEOUT)
                     with self.context.wrap_socket(remote, server_hostname=self.server_name) as tunnel:
                         tunnel.settimeout(FRAME_TIMEOUT)
                         verify_peer(tunnel, self.allow_pins)
-                        forward_one_frame(client, tunnel)
+                        send_frame(tunnel, frame)
+                        finish_tls(tunnel)
         except (OSError, ValueError, TimeoutError):
             # Connection is rejected closed. Do not log signed frame contents.
             pass

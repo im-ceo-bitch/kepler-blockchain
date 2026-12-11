@@ -5,12 +5,32 @@ use crate::{
     bft_proposal::SignedProposal,
     block::{transaction_root, Block},
     codec,
-    consensus::ValidatorSet,
+    consensus::{TimeoutCertificate, ValidatorSet},
     finality_gate::FinalityEvidence,
     monetary_replay::{MonetaryReplay, ReplayCheckpoint, MAX_STEP_MS, MAX_TXS},
     security_rehearsal::{Approval, DraftPolicy, SecurityRehearsal, StakeCommand},
 };
 use serde::{Deserialize, Serialize};
+
+/// Bounded local rehearsal: only conservative pre-vote timeouts, no lock transfer.
+pub const MAX_SECURED_ROUND: u32 = 8;
+
+pub(crate) fn verify_round_chain(
+    set: &ValidatorSet,
+    height: u64,
+    round: u32,
+    proofs: &[TimeoutCertificate],
+) -> Result<(), String> {
+    if round > MAX_SECURED_ROUND || proofs.len() != round as usize {
+        return Err("invalid secured round evidence length".into());
+    }
+    for (previous, proof) in proofs.iter().enumerate() {
+        proof
+            .verify(set, height, previous as u32)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 /// Exact ordered sidecar is committed by the signed block's state_root.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -55,7 +75,7 @@ impl SecuredReplay {
             return Err("invalid secured rehearsal manifest or policy".into());
         }
         policy.treasury_signers.sort();
-        let mut domain = b"SPIDER/M01/SECURED-REHEARSAL/BOUNDARY-REWARD/V1\0".to_vec();
+        let mut domain = b"SPIDER/M01/SECURED-REHEARSAL/PREVOTE-TIMEOUT/V2\0".to_vec();
         codec::push_bytes(&mut domain, verified_manifest_message);
         codec::push_u64(&mut domain, policy.minimum_bond);
         codec::push_u64(&mut domain, policy.unbond_blocks);
@@ -189,8 +209,8 @@ impl SecuredReplay {
         batch: &SecurityBatch,
         trusted_max_ms: u64,
     ) -> Result<SecurityRehearsal, String> {
-        if proposal.round != 0 {
-            return Err("secured rehearsal accepts round zero only".into());
+        if proposal.round > MAX_SECURED_ROUND {
+            return Err("unsupported secured round".into());
         }
         let block = &proposal.block;
         let (next, commitment) = self.execute(block, batch, trusted_max_ms)?;
@@ -210,6 +230,17 @@ impl SecuredReplay {
         batch: &SecurityBatch,
         trusted_max_ms: u64,
     ) -> Result<(), String> {
+        self.check_round_proposal(proposal, batch, &[], trusted_max_ms)
+    }
+
+    pub fn check_round_proposal(
+        &self,
+        proposal: &SignedProposal,
+        batch: &SecurityBatch,
+        proofs: &[TimeoutCertificate],
+        trusted_max_ms: u64,
+    ) -> Result<(), String> {
+        verify_round_chain(&self.set, proposal.height, proposal.round, proofs)?;
         self.verify(proposal, batch, trusted_max_ms).map(|_| ())
     }
 
@@ -219,9 +250,12 @@ impl SecuredReplay {
         record: &SecuredEvidence,
         trusted_max_ms: u64,
     ) -> Result<ReplayCheckpoint, String> {
-        if !record.certificate.view_changes.is_empty() {
-            return Err("no secured view-change support".into());
-        }
+        verify_round_chain(
+            &self.set,
+            record.certificate.proposal.height,
+            record.certificate.proposal.round,
+            &record.certificate.view_changes,
+        )?;
         let proposal = &record.certificate.proposal;
         let next = self.verify(proposal, &record.security, trusted_max_ms)?;
         record.certificate.verify_certificate(&self.set)?;

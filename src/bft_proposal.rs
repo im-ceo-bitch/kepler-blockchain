@@ -87,7 +87,7 @@ impl SignedProposal {
         Ok(result)
     }
 
-    /// Round-zero rehearsal only. The candidate is executed before reserving a signature.
+    /// Secured rehearsal only. Execute candidate before reserving a signature.
     pub(crate) fn sign_secured(
         replay: &crate::secured_replay::SecuredReplay,
         key: &SigningKey,
@@ -96,6 +96,8 @@ impl SignedProposal {
         transactions: Vec<crate::tx::SignedTransfer>,
         batch: &crate::secured_replay::SecurityBatch,
         trusted_max_ms: u64,
+        round: u32,
+        proofs: &[crate::consensus::TimeoutCertificate],
     ) -> Result<Self, String> {
         let set = replay.validator_set();
         let block = replay.candidate(timestamp_ms, transactions, batch, trusted_max_ms)?;
@@ -105,17 +107,18 @@ impl SignedProposal {
             genesis_hash: set.genesis_hash.clone(),
             validator_set_hash: set.hash(),
             height: block.height,
-            round: 0,
+            round,
             proposer,
             block,
             signature: String::new(),
         };
         result.verify_structure(set).map_err(|e| e.to_string())?;
+        crate::secured_replay::verify_round_chain(set, result.height, round, proofs)?;
         guard
             .reserve_candidate(set, key, result.height, &result.block.hash)
             .map_err(|e| e.to_string())?;
         result.signature = hex::encode(crypto::sign(key, &result.signing_bytes()));
-        replay.check_proposal(&result, batch, trusted_max_ms)?;
+        replay.check_round_proposal(&result, batch, proofs, trusted_max_ms)?;
         Ok(result)
     }
 

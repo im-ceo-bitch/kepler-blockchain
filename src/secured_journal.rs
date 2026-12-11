@@ -194,6 +194,26 @@ impl SecuredJournal {
         }
         self.replay.check_proposal(proposal, batch, trusted_max_ms)
     }
+    /// Return only a previously committed certificate, never a pending file.
+    /// The recipient must re-execute it; this is not an independent trust pin.
+    pub fn evidence_at(&self, height: u64) -> Result<SecuredEvidence, String> {
+        let pin = self.checkpoint()?;
+        if height == 0 || height > pin.height {
+            return Err("height outside committed history".into());
+        }
+        let bytes = read_record(&self.root.join(name(height)), RECORD_CAP)?;
+        let record: SecuredEvidence = serde_json::from_slice(&bytes).map_err(err)?;
+        if record.certificate.proposal.height != height
+            || self.certified_hashes.get((height - 1) as usize)
+                != Some(&record.certificate.proposal.block.hash)
+        {
+            return Err("committed evidence no longer matches journal".into());
+        }
+        record
+            .certificate
+            .verify_certificate(self.replay.validator_set())?;
+        Ok(record)
+    }
     /// Validate into a staged copy, publish without replacement, sync directory,
     /// then expose new in-memory state. Any I/O failure poisons this instance.
     pub fn commit(

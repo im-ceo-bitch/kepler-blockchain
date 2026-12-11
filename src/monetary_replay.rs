@@ -672,38 +672,71 @@ mod tests {
         for node in nodes.iter_mut().skip(1) {
             assert_eq!(node.finalize(&evidence, now).unwrap(), pin);
         }
-        // The next leader is member 1. A second certified block must follow the first.
+        // The next leader is member 1. Deliver the second candidate, votes and
+        // finality certificate over real loopback TCP, including one absent voter.
+        use crate::secured_reactor::round_zero::{self, Reply, Request, Round};
+        use std::net::TcpListener;
+        fn exchange(node: &mut SecuredReactor, message: &Request, now: u64) -> Reply {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                let server = scope.spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    round_zero::serve(node, stream, now).unwrap();
+                });
+                let reply = round_zero::request(address, message).unwrap();
+                server.join().unwrap();
+                reply
+            })
+        }
         let next = nodes[1]
             .propose(START + 2000, vec![], SecurityBatch::default(), now)
             .unwrap();
-        let prevotes = Phase2Quorum {
-            votes: nodes
-                .iter_mut()
-                .take(3)
-                .map(|n| n.prevote(&next, now).unwrap())
-                .collect(),
+        let mut round = Round::new(&nodes[1], next.clone(), now).unwrap();
+        let request = Request::Prevote(Box::new(next.clone()));
+        for (i, node) in nodes.iter_mut().take(3).enumerate() {
+            let Reply::Vote(vote) = exchange(node, &request, now) else {
+                panic!("expected prevote");
+            };
+            assert!(round.record((*vote).clone()).unwrap());
+            assert!(!round.record((*vote).clone()).unwrap());
+            let mut wrong = (*vote).clone();
+            wrong.round = 1;
+            assert!(round.record(wrong).is_err());
+            let mut wrong = (*vote).clone();
+            wrong.genesis_hash = "00".repeat(32);
+            assert!(round.record(wrong).is_err());
+            let mut wrong = (*vote).clone();
+            wrong.signature = "00".repeat(64);
+            assert!(round.record(wrong).is_err());
+            if i < 2 {
+                assert!(round.quorum(VoteStep::Prevote).unwrap().is_none());
+            }
+        }
+        assert!(round.certificate().unwrap().is_none());
+        let prevotes = round.quorum(VoteStep::Prevote).unwrap().unwrap();
+        let request = Request::Precommit {
+            candidate: Box::new(next),
+            prevotes,
         };
-        let precommits = Phase2Quorum {
-            votes: nodes
-                .iter_mut()
-                .take(3)
-                .map(|n| n.precommit(&next, &prevotes, now).unwrap())
-                .collect(),
-        };
-        let second = SecuredEvidence {
-            certificate: FinalityEvidence {
-                proposal: next.proposal,
-                prevotes,
-                precommits,
-                view_changes: vec![],
-            },
-            security: next.security,
-        };
+        for node in nodes.iter_mut().take(3) {
+            let Reply::Vote(vote) = exchange(node, &request, now) else {
+                panic!("expected precommit");
+            };
+            assert!(round.record(*vote).unwrap());
+        }
+        let second = round.certificate().unwrap().unwrap();
         let final_pin = nodes[0].finalize(&second, now).unwrap();
         assert_eq!(final_pin.height, 2);
+        let request = Request::Finalize(Box::new(second));
         for node in nodes.iter_mut().skip(1) {
-            assert_eq!(node.finalize(&second, now).unwrap(), final_pin);
+            let Reply::Checkpoint(checkpoint) = exchange(node, &request, now) else {
+                panic!("expected checkpoint");
+            };
+            assert_eq!(*checkpoint, final_pin);
+            assert_eq!(node.checkpoint().unwrap(), final_pin);
         }
+        assert!(round_zero::request("192.0.2.1:1".parse().unwrap(), &request).is_err());
         drop(nodes);
         // Crash before publication: the complete pending evidence is recovered only with the trusted pin.
         let journal = paths[0].join("journal");
@@ -771,6 +804,205 @@ mod tests {
             &final_pin
         )
         .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn secured_missing_leader_timeout_recovery_and_pinned_catchup() {
+        use crate::consensus::TimeoutCertificate;
+        use crate::secured_reactor::{
+            round_zero::{self, Round, TimeoutRound},
+            SecuredReactor,
+        };
+        use crate::secured_replay::{SecuredReplay, SecurityBatch};
+        use crate::security_rehearsal::DraftPolicy;
+        use std::{
+            fs,
+            net::TcpListener,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let roles = std::array::from_fn(|i| addr(i as u8 + 1));
+        let legacy = expected_chain_id(START, &roles);
+        let (_, keys) = model();
+        let members = keys
+            .keys()
+            .map(|k| Validator {
+                public_key: k.clone(),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(legacy.clone(), "11".repeat(32), members).unwrap();
+        let policy = DraftPolicy {
+            minimum_bond: 100_000,
+            unbond_blocks: 3,
+            slash_bps: 2500,
+            treasury_threshold: 2,
+            treasury_signers: (21..24)
+                .map(|i| hex::encode(key(i).verifying_key().to_bytes()))
+                .collect(),
+        };
+        let genesis = SecuredReplay::new(
+            legacy,
+            START,
+            roles,
+            &set,
+            b"disposable timeout test manifest",
+            policy,
+        )
+        .unwrap();
+        let initial = genesis.checkpoint();
+        let root = std::env::temp_dir().join(format!(
+            "secured-round-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let paths: Vec<_> = (0..4).map(|i| root.join(i.to_string())).collect();
+        let keys: Vec<_> = genesis
+            .validator_set()
+            .members
+            .iter()
+            .map(|v| keys[&v.public_key].to_bytes())
+            .collect();
+        let now = START + 3000;
+        let mut nodes: Vec<_> = paths
+            .iter()
+            .zip(&keys)
+            .map(|(path, k)| {
+                SecuredReactor::initialize(path, genesis.clone(), SigningKey::from_bytes(k), now)
+                    .unwrap()
+            })
+            .collect();
+        // A delayed leader's candidate is not voted on by the three timeout voters.
+        let old = nodes[0]
+            .propose(START + 1000, vec![], SecurityBatch::default(), now)
+            .unwrap();
+        let votes: Vec<_> = nodes
+            .iter_mut()
+            .skip(1)
+            .map(|n| n.timeout(0).unwrap())
+            .collect();
+        assert!(nodes[2].prevote(&old, now).is_err());
+        drop(nodes.remove(2));
+        let mut reopened = SecuredReactor::open(
+            &paths[2],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[2]),
+            now,
+            &initial,
+        )
+        .unwrap();
+        assert_eq!(reopened.timeout(0).unwrap(), votes[1]);
+        nodes.insert(2, reopened);
+        let mut bad = TimeoutCertificate {
+            votes: votes[..2].to_vec(),
+        };
+        assert!(nodes[1].enter_round(&[bad.clone()]).is_err());
+        bad.votes.push(votes[0].clone());
+        assert!(nodes[1].enter_round(&[bad]).is_err());
+        assert_eq!(nodes[1].current_round().unwrap(), 0);
+        let mut timeouts = TimeoutRound::new(&nodes[1]).unwrap();
+        for vote in &votes[..2] {
+            assert!(timeouts.record(vote.clone()).unwrap());
+        }
+        assert!(timeouts.certificate().unwrap().is_none());
+        assert!(!timeouts.record(votes[0].clone()).unwrap());
+        let mut forged = votes[2].clone();
+        forged.signature = "00".repeat(64);
+        assert!(timeouts.record(forged).is_err());
+        assert!(timeouts.record(votes[2].clone()).unwrap());
+        let proof = timeouts.certificate().unwrap().unwrap();
+        nodes[1].enter_round(std::slice::from_ref(&proof)).unwrap();
+        drop(nodes.remove(1));
+        let reopened = SecuredReactor::open(
+            &paths[1],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[1]),
+            now,
+            &initial,
+        )
+        .unwrap();
+        assert_eq!(reopened.current_round().unwrap(), 1);
+        nodes.insert(1, reopened);
+        let candidate = nodes[1]
+            .propose(START + 2000, vec![], SecurityBatch::default(), now)
+            .unwrap();
+        assert_eq!(candidate.proposal.round, 1);
+        assert_ne!(candidate.proposal.block.hash, old.proposal.block.hash);
+        let mut missing = candidate.clone();
+        missing.view_changes.clear();
+        assert!(nodes[2].prevote(&missing, now).is_err());
+        assert!(nodes[1].prevote(&old, now).is_err());
+        let mut collector = Round::new(&nodes[1], candidate.clone(), now).unwrap();
+        for node in nodes.iter_mut().skip(1) {
+            collector
+                .record(node.prevote(&candidate, now).unwrap())
+                .unwrap();
+        }
+        assert!(nodes[1].timeout(1).is_err());
+        let pv = collector.quorum(VoteStep::Prevote).unwrap().unwrap();
+        for node in nodes.iter_mut().skip(1) {
+            collector
+                .record(node.precommit(&candidate, &pv, now).unwrap())
+                .unwrap();
+        }
+        drop(nodes.remove(3));
+        let mut reopened = SecuredReactor::open(
+            &paths[3],
+            genesis.clone(),
+            SigningKey::from_bytes(&keys[3]),
+            now,
+            &initial,
+        )
+        .unwrap();
+        assert_eq!(reopened.current_round().unwrap(), 1);
+        assert!(reopened.recover_votes(now).unwrap().1.is_some());
+        nodes.push(reopened);
+        let evidence = collector.certificate().unwrap().unwrap();
+        let mut invalid = evidence.clone();
+        invalid.certificate.view_changes.clear();
+        assert!(nodes[0].finalize(&invalid, now).is_err());
+        let pin = nodes[1].finalize(&evidence, now).unwrap();
+        for node in nodes.iter_mut().skip(2) {
+            assert_eq!(node.finalize(&evidence, now).unwrap(), pin);
+        }
+        let mut wrong_pin = pin.clone();
+        wrong_pin.state_root = "00".repeat(32);
+        assert!(nodes[0]
+            .catch_up(std::slice::from_ref(&evidence), &wrong_pin, now)
+            .is_err());
+        assert_eq!(nodes[0].checkpoint().unwrap(), initial);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (lagging, peers) = nodes.split_at_mut(1);
+        std::thread::scope(|scope| {
+            let peer = &mut peers[0];
+            let server = scope.spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                round_zero::serve(peer, stream, now).unwrap();
+            });
+            assert_eq!(
+                round_zero::synchronize(&mut lagging[0], address, &pin, now).unwrap(),
+                pin
+            );
+            server.join().unwrap();
+        });
+        assert!(nodes.iter().all(|n| n.checkpoint().unwrap() == pin));
+        assert!(nodes.iter().all(|n| n.current_round().unwrap() == 0));
+        drop(nodes);
+        let reopened = SecuredReactor::open(
+            &paths[3],
+            genesis,
+            SigningKey::from_bytes(&keys[3]),
+            now,
+            &pin,
+        )
+        .unwrap();
+        assert_eq!(reopened.checkpoint().unwrap(), pin);
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
 }

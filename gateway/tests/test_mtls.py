@@ -120,6 +120,56 @@ class MTLSRelayTests(unittest.TestCase):
         self.assertTrue(finished.wait(12), 'mTLS relay did not deliver a frame within 12 seconds')
         self.assertEqual(received, [payload], f'mTLS frame delivery failed: {errors}')
 
+    def test_truncated_authenticated_frame_never_reaches_plaintext_listener(self):
+        target = listener()
+        target.settimeout(1.0)
+        self.addCleanup(target.close)
+        remote = listener()
+        remote_host = self.launch(remote, True, target.getsockname(),
+                                  self.server_cert, self.server_key, {cert_pin(self.client_cert)})
+        ctx = relay_module.ssl_context(server=False, ca=str(self.root/'ca.pem'),
+                                       cert=str(self.client_cert), key=str(self.client_key))
+        with socket.create_connection(remote_host, timeout=2) as raw:
+            with ctx.wrap_socket(raw, server_hostname='node-b.test') as tls:
+                tls.sendall(struct.pack('>I', 4096) + b'partial')
+        with self.assertRaises(socket.timeout):
+            target.accept()
+
+    def test_repeated_fragmented_frames_deliver_exact_bytes(self):
+        target = listener()
+        target.settimeout(12)
+        self.addCleanup(target.close)
+        remote_host = self.launch(listener(), True, target.getsockname(),
+                                  self.server_cert, self.server_key, {cert_pin(self.client_cert)})
+        local_host = self.launch(listener(), False, remote_host,
+                                 self.client_cert, self.client_key, {cert_pin(self.server_cert)})
+        for size in (1, 65537, 262144, relay_module.MAX_FRAME):
+            with self.subTest(size=size):
+                payload = (bytes(range(256)) * ((size + 255) // 256))[:size]
+                errors, received = [], []
+                def capture():
+                    try:
+                        connection, _ = target.accept()
+                        with connection:
+                            connection.settimeout(12)
+                            received.append(relay_module.receive_frame(connection)[1])
+                            self.assertEqual(connection.recv(1), b'')
+                    except Exception as exc:
+                        errors.append(repr(exc))
+                thread = threading.Thread(target=capture, daemon=True)
+                thread.start()
+                with socket.create_connection(local_host, timeout=12) as sock:
+                    header = struct.pack('>I', size)
+                    sock.sendall(header[:2])
+                    sock.sendall(header[2:])
+                    for offset in range(0, size, 4093):
+                        sock.sendall(payload[offset:offset+4093])
+                thread.join(12)
+                self.assertFalse(thread.is_alive(), 'receiver did not finish')
+                self.assertFalse(errors, errors)
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0], payload)
+
     def test_unapproved_client_certificate_denied_after_ca_verification(self):
         target = listener()
         target.settimeout(0.7)

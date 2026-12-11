@@ -89,10 +89,19 @@ fn read(path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     }
     Ok(bytes)
 }
+struct VerifiedMainnet {
+    replay: MonetaryReplay,
+    legacy_chain_id: String,
+    genesis_ms: u64,
+    roles: [String; 6],
+    original_set: ValidatorSet,
+    message: Vec<u8>,
+}
+
 fn check(
     c: Candidate,
     proofs: BTreeMap<String, String>,
-) -> Result<Option<MonetaryReplay>, Box<dyn Error>> {
+) -> Result<Option<VerifiedMainnet>, Box<dyn Error>> {
     let s = &c.spec;
     let mainnet = c.status == "MAINNET_POLICY_CANDIDATE_NOT_ACTIVATED";
     if (!mainnet && c.status != "OFFLINE_CANDIDATE_NO_LIVE_ISSUANCE")
@@ -234,18 +243,77 @@ fn check(
         .collect::<Result<_, Box<dyn Error>>>()?;
     let roles: [String; 6] = roles.try_into().map_err(|_| "wrong role count")?;
     let replay = MonetaryReplay::new(
-        ledger.chain_id,
+        ledger.chain_id.clone(),
         s.timestamp_ms,
-        roles,
+        roles.clone(),
         &c.validators,
         &message,
     )?;
-    Ok(Some(replay))
+    Ok(Some(VerifiedMainnet {
+        replay,
+        legacy_chain_id: ledger.chain_id,
+        genesis_ms: s.timestamp_ms,
+        roles,
+        original_set: c.validators,
+        message,
+    }))
 }
+fn secured_wallet_view(
+    mut secured: spider_chain::secured_replay::SecuredReplay,
+    records: &[spider_chain::secured_replay::SecuredEvidence],
+    bound: u64,
+    expected: &ReplayCheckpoint,
+    account: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    if !address::validate(account) || account != account.to_ascii_lowercase() {
+        return Err("invalid canonical wallet address".into());
+    }
+    let initial = secured.checkpoint();
+    if initial.height != 0
+        || records.len() > 1024
+        || expected.height != records.len() as u64
+        || expected.chain_id != initial.chain_id
+        || expected.genesis_hash != initial.genesis_hash
+        || bound < secured.state().money().timestamp_ms()
+    {
+        return Err("invalid secured history scope or bound".into());
+    }
+    for record in records {
+        secured.commit(record, bound)?;
+    }
+    if &secured.checkpoint() != expected {
+        return Err("secured wallet checkpoint mismatch".into());
+    }
+    let state = secured.state();
+    let money = state.money();
+    let mut bonded = 0u64;
+    for member in &secured.validator_set().members {
+        if address::from_public_key(&canonical_hex::<32>(&member.public_key)?) == account {
+            bonded = state.bonded(&member.public_key);
+            break;
+        }
+    }
+    let available = money
+        .balance(account)
+        .checked_sub(money.locked(account))
+        .and_then(|n| n.checked_sub(bonded))
+        .ok_or("wallet lock invariant")?;
+    Ok(serde_json::json!({
+        "schema": 1, "status": "OFFLINE_SECURED_REHEARSAL_ONLY", "asset": "SPD", "decimals": 9,
+        "checkpoint": expected, "timestamp_ms": money.timestamp_ms().to_string(), "address": account,
+        "balance_atomic": money.balance(account).to_string(), "vesting_locked_atomic": money.locked(account).to_string(),
+        "bonded_atomic": bonded.to_string(), "model_available_atomic": available.to_string(),
+        "nonce": money.nonce(account).to_string(), "issued_atomic": money.issued().to_string(),
+        "unpaid_reward_pool_atomic": money.reward_pool().to_string(),
+        "max_supply_atomic": mp::MAX_SUPPLY.to_string(), "live_issuance_authorized": false,
+        "transfer_enabled": false, "live_balance_available": false
+    }))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if !matches!(args.len(), 3 | 4 | 5 | 6 | 7 | 8) {
-        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json>]".into());
+    if !(3..=9).contains(&args.len()) {
+        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --secured-wallet-view <draft-policy.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address>]".into());
     }
     let replay = check(
         serde_json::from_slice(&read(&args[1])?)?,
@@ -254,7 +322,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 3 {
         return Ok(());
     }
-    let mut replay = replay.ok_or("M-01 candidate required for rehearsal")?;
+    let verified = replay.ok_or("M-01 candidate required for rehearsal")?;
+    if args.len() == 9 && args[3] == "--secured-wallet-view" {
+        use spider_chain::secured_replay::{SecuredEvidence, SecuredReplay};
+        use spider_chain::security_rehearsal::DraftPolicy;
+        let policy: DraftPolicy = serde_json::from_slice(&read(&args[4])?)?;
+        let records: Vec<SecuredEvidence> = serde_json::from_slice(&read(&args[5])?)?;
+        let bound: u64 = args[6].parse()?;
+        let expected: ReplayCheckpoint = serde_json::from_slice(&read(&args[7])?)?;
+        let account = &args[8];
+        let secured = SecuredReplay::new(
+            verified.legacy_chain_id,
+            verified.genesis_ms,
+            verified.roles,
+            &verified.original_set,
+            &verified.message,
+            policy,
+        )?;
+        let view = secured_wallet_view(secured, &records, bound, &expected, account)?;
+        println!("{view}");
+        return Ok(());
+    }
+    let mut replay = verified.replay;
     if args.len() == 4 && args[3] == "--describe-rehearsal" {
         println!(
             "{}",
@@ -335,4 +424,116 @@ fn main() -> Result<(), Box<dyn Error>> {
         serde_json::json!({"status":"OFFLINE_REHEARSAL_ONLY", "height":replay.state().height(), "state_root":replay.state().state_root(), "tip":replay.tip(), "issued_atomic":replay.state().issued().to_string(), "reward_pool_atomic":replay.state().reward_pool().to_string(), "checkpoint":replay.checkpoint(), "live_issuance_authorized":false})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod wallet_tests {
+    use super::*;
+    use spider_chain::{
+        consensus::Validator,
+        ledger::{mainnet_chain_id, Asset},
+        secured_replay::SecuredReplay,
+        security_rehearsal::DraftPolicy,
+    };
+    fn pk(i: u8) -> [u8; 32] {
+        let mut seed = [i; 32];
+        seed[0] = 123;
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes()
+    }
+    fn setup() -> (SecuredReplay, String) {
+        let start = 1_800_000_000_000;
+        let roles: [String; 6] =
+            std::array::from_fn(|i| address::from_public_key(&pk(i as u8 + 1)));
+        let accounts = roles
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                (
+                    addr.clone(),
+                    Account {
+                        nonce: 0,
+                        balances: BTreeMap::from([(SPD.to_string(), mp::allocation_amount(i))]),
+                    },
+                )
+            })
+            .collect();
+        let mut g = Genesis {
+            chain_id: "unit-test".into(),
+            timestamp_ms: start,
+            assets: vec![Asset {
+                id: SPD.into(),
+                decimals: SPD_DECIMALS,
+                initial_supply: mp::GENESIS_SUPPLY,
+            }],
+            accounts,
+        };
+        g.chain_id = mainnet_chain_id(
+            start,
+            &Ledger::from_genesis(g.clone()).unwrap().state_root(),
+        );
+        let ledger = Ledger::from_genesis(g).unwrap();
+        let members = (11..15)
+            .map(|i| Validator {
+                public_key: hex::encode(pk(i)),
+                power: 1,
+            })
+            .collect();
+        let set = ValidatorSet::new(ledger.chain_id.clone(), ledger.genesis_hash, members).unwrap();
+        let policy = DraftPolicy {
+            minimum_bond: 1,
+            unbond_blocks: 3,
+            slash_bps: 100,
+            treasury_threshold: 2,
+            treasury_signers: (21..24).map(|i| hex::encode(pk(i))).collect(),
+        };
+        let founder = roles[3].clone();
+        (
+            SecuredReplay::new(
+                ledger.chain_id,
+                start,
+                roles,
+                &set,
+                b"wallet-view unit test only",
+                policy,
+            )
+            .unwrap(),
+            founder,
+        )
+    }
+    #[test]
+    fn secured_wallet_genesis_is_locked_and_never_live() {
+        let (model, founder) = setup();
+        let pin = model.checkpoint();
+        let bound = model.state().money().timestamp_ms();
+        let view = secured_wallet_view(model.clone(), &[], bound, &pin, &founder).unwrap();
+        assert_eq!(view["balance_atomic"], mp::allocation_amount(3).to_string());
+        assert_eq!(
+            view["vesting_locked_atomic"],
+            mp::allocation_amount(3).to_string()
+        );
+        assert_eq!(view["model_available_atomic"], "0");
+        assert_eq!(view["live_balance_available"], false);
+        assert_eq!(view["transfer_enabled"], false);
+        let absent = address::from_public_key(&pk(35));
+        assert_eq!(
+            secured_wallet_view(model, &[], bound, &pin, &absent).unwrap()["balance_atomic"],
+            "0"
+        );
+    }
+    #[test]
+    fn secured_wallet_rejects_wrong_pin_bound_and_address() {
+        let (model, founder) = setup();
+        let pin = model.checkpoint();
+        let bound = model.state().money().timestamp_ms();
+        let mut wrong = pin.clone();
+        wrong.state_root = "00".repeat(32);
+        assert!(secured_wallet_view(model.clone(), &[], bound, &wrong, &founder).is_err());
+        wrong = pin.clone();
+        wrong.height = 1;
+        assert!(secured_wallet_view(model.clone(), &[], bound, &wrong, &founder).is_err());
+        assert!(secured_wallet_view(model.clone(), &[], bound - 1, &pin, &founder).is_err());
+        assert!(secured_wallet_view(model, &[], bound, &pin, "spider1invalid").is_err());
+    }
 }
