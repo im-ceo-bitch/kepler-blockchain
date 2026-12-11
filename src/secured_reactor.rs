@@ -521,35 +521,53 @@ impl SecuredReactor {
         self.poisoned = false;
         Ok((prevote, precommit))
     }
+    fn check_local_finality(&self, evidence: &SecuredEvidence) -> Result<(), String> {
+        let proposal = &evidence.certificate.proposal;
+        if proposal.round < self.current_round()? {
+            return Err("stale finality round".into());
+        }
+        if let Some((round, hash)) = self.signer.locked_value(proposal.height).map_err(err)? {
+            if round != proposal.round || hash != proposal.block.hash {
+                return Err("certificate conflicts with durable local lock".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn finalize(
         &mut self,
         evidence: &SecuredEvidence,
         trusted_max_ms: u64,
     ) -> Result<ReplayCheckpoint, String> {
         self.healthy()?;
+        let current = self.checkpoint()?;
+        let proposal = &evidence.certificate.proposal;
+        // A lost ACK must not require rewriting the journal. Only acknowledge
+        // the exact current block and sidecar, with independently valid signatures.
+        if current.height != 0 && proposal.height == current.height {
+            evidence
+                .certificate
+                .verify_certificate(self.journal.replay()?.validator_set())?;
+            let saved = self.journal.evidence_at(current.height)?;
+            if saved.certificate.proposal.block != proposal.block
+                || serde_json::to_vec(&saved.security).map_err(err)?
+                    != serde_json::to_vec(&evidence.security).map_err(err)?
+                || proposal.block.timestamp_ms > trusted_max_ms
+            {
+                return Err("conflicting finality retry".into());
+            }
+            return Ok(current);
+        }
         self.journal.replay()?.check_round_proposal(
-            &evidence.certificate.proposal,
+            proposal,
             &evidence.security,
             &evidence.certificate.view_changes,
             trusted_max_ms,
         )?;
-        if evidence.certificate.proposal.round < self.current_round()? {
-            return Err("stale finality round".into());
-        }
         evidence
             .certificate
             .verify_certificate(self.journal.replay()?.validator_set())?;
-        if let Some((round, hash)) = self
-            .signer
-            .locked_value(evidence.certificate.proposal.height)
-            .map_err(err)?
-        {
-            if round != evidence.certificate.proposal.round
-                || hash != evidence.certificate.proposal.block.hash
-            {
-                return Err("certificate conflicts with durable local lock".into());
-            }
-        }
+        self.check_local_finality(evidence)?;
         self.journal.commit(evidence, trusted_max_ms)
     }
     pub fn evidence_at(&self, height: u64) -> Result<SecuredEvidence, String> {
@@ -573,6 +591,12 @@ impl SecuredReactor {
         {
             return Err("invalid catch-up scope".into());
         }
+        // Check all deterministic failure conditions before writing a prefix.
+        // Only the first height can have a live local signing reservation.
+        if let Some(first) = records.first() {
+            self.check_local_finality(first)?;
+        }
+        self.journal.check_capacity(records)?;
         let mut staged = self.journal.replay()?.clone();
         let mut size = 0usize;
         for record in records {
@@ -673,6 +697,91 @@ impl SecuredPacemaker {
             }
         }
         reactor.timeout(round).map(PacemakerEvent::Timeout)
+    }
+}
+
+/// Drives the existing V2 pre-vote timeout protocol on the owning reactor
+/// thread. Incoming votes are authenticated by TimeoutRound. No network message
+/// can force a local signature before the monotonic timer expires. The caller
+/// relays signed votes and proof chains, and owns the event loop and transport.
+/// A locked or split-vote round is deliberately not unlocked by this driver.
+pub struct SecuredRoundDriver {
+    timer: SecuredPacemaker,
+    slot: Option<(u64, u32)>,
+    collector: Option<round_zero::TimeoutRound>,
+}
+
+#[derive(Debug)]
+pub struct RoundDrive {
+    pub event: PacemakerEvent,
+    pub advanced: Option<Vec<TimeoutCertificate>>,
+}
+
+impl SecuredRoundDriver {
+    pub fn new(delay: std::time::Duration, now: std::time::Instant) -> Result<Self, String> {
+        Ok(Self {
+            timer: SecuredPacemaker::new(delay, now)?,
+            slot: None,
+            collector: None,
+        })
+    }
+
+    fn refresh(&mut self, reactor: &SecuredReactor) -> Result<(), String> {
+        let slot = (reactor.next_height()?, reactor.current_round()?);
+        if self.slot != Some(slot) {
+            self.collector = if slot.1 < MAX_SECURED_ROUND {
+                Some(round_zero::TimeoutRound::new(reactor)?)
+            } else {
+                None
+            };
+            self.slot = Some(slot);
+        }
+        Ok(())
+    }
+
+    pub fn observe(
+        &mut self,
+        reactor: &SecuredReactor,
+        vote: SignedTimeout,
+    ) -> Result<bool, String> {
+        self.refresh(reactor)?;
+        self.collector
+            .as_mut()
+            .ok_or("secured round cap")?
+            .record(vote)
+    }
+
+    pub fn poll(
+        &mut self,
+        reactor: &mut SecuredReactor,
+        now: std::time::Instant,
+        trusted_max_ms: u64,
+    ) -> Result<RoundDrive, String> {
+        self.refresh(reactor)?;
+        let event = self.timer.poll(reactor, now, trusted_max_ms)?;
+        if let PacemakerEvent::Timeout(vote) = &event {
+            self.observe(reactor, vote.clone())?;
+        }
+        let certificate = match &self.collector {
+            Some(collector) => collector.certificate()?,
+            None => None,
+        };
+        let mut advanced = None;
+        if let Some(proof) = certificate {
+            // This protocol does not authorize cross-round lock transfer.
+            let height = reactor.next_height()?;
+            if reactor.signer.locked_value(height).map_err(err)?.is_none() {
+                let mut chain = reactor.round_chain()?;
+                chain.push(proof);
+                reactor.enter_round(&chain)?;
+                self.refresh(reactor)?;
+                // Arm the next timer at the actual transition, not the next poll.
+                self.timer.slot = self.slot;
+                self.timer.since = now;
+                advanced = Some(chain);
+            }
+        }
+        Ok(RoundDrive { event, advanced })
     }
 }
 
@@ -1018,7 +1127,16 @@ pub mod round_zero {
     /// unsigned checkpoint reply is a diagnostic ACK, not a trusted recovery pin.
     pub fn request(address: SocketAddr, request: &Request) -> Result<Reply, String> {
         loopback(address)?;
-        let deadline = Instant::now() + TIMEOUT;
+        request_before(address, request, Instant::now() + TIMEOUT)
+    }
+
+    fn request_before(
+        address: SocketAddr,
+        request: &Request,
+        deadline: Instant,
+    ) -> Result<Reply, String> {
+        loopback(address)?;
+        let deadline = deadline.min(Instant::now() + TIMEOUT);
         let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?).map_err(err)?;
         check_stream(&stream)?;
         send(&mut stream, request, deadline)?;
@@ -1033,6 +1151,18 @@ pub mod round_zero {
         expected: &ReplayCheckpoint,
         trusted_max_ms: u64,
     ) -> Result<ReplayCheckpoint, String> {
+        synchronize_any(reactor, &[address], expected, trusted_max_ms)
+    }
+
+    /// Bounded fallback across distinct local endpoints. Each returned block is
+    /// authenticated and re-executed before selection. The external target pin
+    /// remains mandatory. A bad peer cannot cause an unverified disk write.
+    pub fn synchronize_any(
+        reactor: &mut SecuredReactor,
+        addresses: &[SocketAddr],
+        expected: &ReplayCheckpoint,
+        trusted_max_ms: u64,
+    ) -> Result<ReplayCheckpoint, String> {
         let start = reactor.checkpoint()?;
         if expected.chain_id != start.chain_id || expected.genesis_hash != start.genesis_hash {
             return Err("catch-up domain mismatch".into());
@@ -1044,23 +1174,50 @@ pub mod round_zero {
         if count > MAX_CATCHUP_BLOCKS as u64 {
             return Err("catch-up range exceeds bound".into());
         }
+        if addresses.is_empty() || addresses.len() > 4 {
+            return Err("catch-up requires one to four peers".into());
+        }
+        let mut distinct = std::collections::BTreeSet::new();
+        for address in addresses {
+            loopback(*address)?;
+            if !distinct.insert(*address) {
+                return Err("duplicate catch-up peer".into());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut records = Vec::new();
+        let mut staged = reactor.journal.replay()?.clone();
         let mut size = 0usize;
         for offset in 1..=count {
             let height = start.height + offset;
-            let Reply::Evidence(record) = request(address, &Request::Evidence { height })? else {
-                return Err("expected certified evidence reply".into());
-            };
-            if record.certificate.proposal.height != height {
-                return Err("wrong catch-up height".into());
+            let mut accepted = None;
+            for address in addresses {
+                remaining(deadline)?;
+                let query = Request::Evidence { height };
+                let Ok(Reply::Evidence(record)) = request_before(*address, &query, deadline) else {
+                    continue;
+                };
+                if record.certificate.proposal.height != height {
+                    continue;
+                }
+                let length = serde_json::to_vec(&record).map_err(err)?.len();
+                if size.checked_add(length).is_none_or(|n| n > CATCHUP_CAP) {
+                    continue;
+                }
+                let mut next = staged.clone();
+                if next.commit(&record, trusted_max_ms).is_err() {
+                    continue;
+                }
+                accepted = Some((*record, next, length));
+                break;
             }
-            size = size
-                .checked_add(serde_json::to_vec(&record).map_err(err)?.len())
-                .ok_or("catch-up size overflow")?;
-            if size > CATCHUP_CAP {
-                return Err("catch-up exceeds byte bound".into());
-            }
-            records.push(*record);
+            let (record, next, length) = accepted.ok_or("no peer supplied valid next evidence")?;
+            staged = next;
+            size += length;
+            records.push(record);
+        }
+        if &staged.checkpoint() != expected {
+            return Err("catch-up differs from independent checkpoint".into());
         }
         reactor.catch_up(&records, expected, trusted_max_ms)
     }
@@ -1089,3 +1246,7 @@ pub mod round_zero {
         }
     }
 }
+
+// Separate V3 proof verifier; never used to relax V2 signer checks.
+#[path = "secured_v3/round_change.rs"]
+pub mod v3_round_change;

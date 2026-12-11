@@ -214,6 +214,31 @@ impl SecuredJournal {
             .verify_certificate(self.replay.validator_set())?;
         Ok(record)
     }
+    /// Preflight journal capacity for a full catch-up suffix before any write.
+    pub(crate) fn check_capacity(&self, records: &[SecuredEvidence]) -> Result<(), String> {
+        let height = self.checkpoint()?.height;
+        if height
+            .checked_add(records.len() as u64)
+            .is_none_or(|h| h > MAX_RECORDS)
+        {
+            return Err("offline journal height capacity exceeded".into());
+        }
+        let mut total = self.bytes;
+        for record in records {
+            let length = serde_json::to_vec(record).map_err(err)?.len() as u64;
+            if length > RECORD_CAP {
+                return Err("offline journal record capacity exceeded".into());
+            }
+            total = total
+                .checked_add(length)
+                .ok_or("offline journal byte overflow")?;
+            if total > TOTAL_CAP {
+                return Err("offline journal capacity exceeded".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Validate into a staged copy, publish without replacement, sync directory,
     /// then expose new in-memory state. Any I/O failure poisons this instance.
     pub fn commit(

@@ -1333,4 +1333,149 @@ mod tests {
         }
         // This test is not a cross-round unlock or authenticated transport test.
     }
+
+    #[test]
+    fn block15_round_driver_and_multi_peer_recovery() {
+        use crate::secured_reactor::{
+            round_zero::{self, Round},
+            PacemakerEvent, SecuredReactor, SecuredRoundDriver,
+        };
+        use crate::secured_replay::SecurityBatch;
+        use std::{
+            fs,
+            net::TcpListener,
+            path::PathBuf,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let process_id = std::process::id();
+        let name = format!("spider-round-driver-{process_id}-{timestamp}");
+        let root = Temp(std::env::temp_dir().join(name));
+        fs::create_dir(&root.0).unwrap();
+        let (genesis, seeds) = block15_fixture();
+        let initial = genesis.checkpoint();
+        let bound = START + 3000;
+        let mut nodes = Vec::new();
+        for (index, seed) in seeds.iter().enumerate() {
+            let path = root.0.join(format!("node-{index}"));
+            let key = SigningKey::from_bytes(seed);
+            nodes.push(SecuredReactor::initialize(&path, genesis.clone(), key, bound).unwrap());
+        }
+        let start = Instant::now();
+        let delay = Duration::from_millis(200);
+        let mut drivers: Vec<_> = (0..3)
+            .map(|_| SecuredRoundDriver::new(delay, start).unwrap())
+            .collect();
+        let mut votes = Vec::new();
+        for (driver, node) in drivers.iter_mut().zip(nodes.iter_mut().skip(1)) {
+            let first = driver.poll(node, start, bound).unwrap();
+            assert!(matches!(first.event, PacemakerEvent::Waiting));
+            assert!(first.advanced.is_none());
+            let result = driver.poll(node, start + delay, bound).unwrap();
+            let PacemakerEvent::Timeout(vote) = result.event else {
+                panic!("expected local timeout");
+            };
+            assert!(result.advanced.is_none());
+            votes.push(vote);
+        }
+        // Each node independently authenticates the same broadcast, not a
+        // coordinator's decision. Duplicate or forged votes do not add power.
+        for (driver, node) in drivers.iter_mut().zip(nodes.iter_mut().skip(1)) {
+            let mut forged = votes[0].clone();
+            forged.signature = "00".repeat(64);
+            assert!(driver.observe(node, forged).is_err());
+            for vote in &votes[..2] {
+                driver.observe(node, vote.clone()).unwrap();
+            }
+            assert!(!driver.observe(node, votes[0].clone()).unwrap());
+            // Some nodes already know the third vote (their own).
+            driver.observe(node, votes[2].clone()).unwrap();
+            let result = driver.poll(node, start + delay, bound).unwrap();
+            assert_eq!(result.advanced.unwrap().len(), 1);
+            assert_eq!(node.current_round().unwrap(), 1);
+            assert!(driver.observe(node, votes[0].clone()).is_err());
+            let next = driver.poll(node, start + delay, bound).unwrap();
+            assert!(matches!(next.event, PacemakerEvent::Waiting));
+        }
+        let candidate = nodes[1]
+            .propose(START + 1000, vec![], SecurityBatch::default(), bound)
+            .unwrap();
+        let mut collector = Round::new(&nodes[1], candidate.clone(), bound).unwrap();
+        for node in nodes.iter_mut().skip(1) {
+            collector
+                .record(node.prevote(&candidate, bound).unwrap())
+                .unwrap();
+        }
+        let prevotes = collector.quorum(VoteStep::Prevote).unwrap().unwrap();
+        for node in nodes.iter_mut().skip(1) {
+            let vote = node.precommit(&candidate, &prevotes, bound).unwrap();
+            collector.record(vote).unwrap();
+        }
+        let evidence = collector.certificate().unwrap().unwrap();
+        let pin = nodes[1].finalize(&evidence, bound).unwrap();
+        // Duplicate delivery after lost ACK must not write a second record.
+        assert_eq!(nodes[1].finalize(&evidence, bound).unwrap(), pin);
+        let mut tampered = evidence.clone();
+        tampered.security.approvals.push(vec![]);
+        assert!(nodes[1].finalize(&tampered, bound).is_err());
+        let mut forged = evidence.clone();
+        forged.certificate.precommits.votes[0].signature = "00".repeat(64);
+        assert!(nodes[1].finalize(&forged, bound).is_err());
+        assert_eq!(nodes[1].checkpoint().unwrap(), pin);
+        assert_eq!(nodes[0].checkpoint().unwrap(), initial);
+
+        let good = TcpListener::bind("127.0.0.1:0").unwrap();
+        let missing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let missing_addr = missing.local_addr().unwrap();
+        let repeated_endpoints = [good_addr, good_addr];
+        assert!(
+            round_zero::synchronize_any(&mut nodes[0], &repeated_endpoints, &pin, bound).is_err()
+        );
+        let outside = ["192.0.2.1:1".parse().unwrap()];
+        assert!(round_zero::synchronize_any(&mut nodes[0], &outside, &pin, bound).is_err());
+        assert_eq!(nodes[0].checkpoint().unwrap(), initial);
+        let (lagging, peers) = nodes.split_at_mut(1);
+        let (committed, pending) = peers.split_at_mut(1);
+        // Node 2 has signed but not yet committed; it cannot serve evidence.
+        // Recover automatically from node 1, with an independently known pin.
+        std::thread::scope(|scope| {
+            let good_node = &mut committed[0];
+            let good_server = scope.spawn(move || {
+                let (stream, _) = good.accept().unwrap();
+                round_zero::serve(good_node, stream, bound).unwrap();
+            });
+            let missing_node = &mut pending[0];
+            let missing_server = scope.spawn(move || {
+                let (stream, _) = missing.accept().unwrap();
+                assert!(round_zero::serve(missing_node, stream, bound).is_err());
+            });
+            let endpoints = [missing_addr, good_addr];
+            let recovered = round_zero::synchronize_any(&mut lagging[0], &endpoints, &pin, bound);
+            assert_eq!(recovered.unwrap(), pin);
+            good_server.join().unwrap();
+            missing_server.join().unwrap();
+        });
+        for node in nodes.iter_mut().skip(2) {
+            assert_eq!(node.finalize(&evidence, bound).unwrap(), pin);
+        }
+        assert!(nodes.iter().all(|node| node.checkpoint().unwrap() == pin));
+        drop(nodes);
+        for (index, seed) in seeds.iter().enumerate() {
+            let path = root.0.join(format!("node-{index}"));
+            let key = SigningKey::from_bytes(seed);
+            let node = SecuredReactor::open(&path, genesis.clone(), key, bound, &pin).unwrap();
+            assert_eq!(node.checkpoint().unwrap(), pin);
+        }
+    }
 }
