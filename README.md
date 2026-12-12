@@ -29,8 +29,7 @@ Our long-term goal: direct international transfers in which the receiver obtains
 
 ## Offline native SPD issuance candidate (closed-network preparation)
 
-`testnet/private_spd.py` prepares a fixed-supply, SPD-only genesis from explicit
-public keys and atomic allocations. It does not create funded private keys,
+`spider-issuance-check prepare --spec SPEC --out NEW_FILE [--mainnet]` prepares a fixed-supply, SPD-only genesis from explicit public keys and atomic allocations. `testnet/private_spd.py` is the independent reference oracle. It does not create funded private keys,
 start validators or authorize real money. `spider-issuance-check` independently
 validates the candidate and strict Ed25519 possession proofs in Rust. The
 reserved candidate chain domain is rejected by the live FinalityJournal until
@@ -112,16 +111,27 @@ actual four-process acceptance and Cargo compilation must be run on a host
 with Rust; they were not runnable in the preparation environment.
 
 ```bash
-python3 -m pip install -r gateway/requirements-ci.txt
-cargo build --locked --release --bin spider-validator
-python3 testnet/local_testnet.py init --directory node-data/local-testnet
-python3 testnet/local_testnet.py run --directory node-data/local-testnet --with-gateway
+cargo build --locked --release --bin spider-validator --bin spider-wallet-gateway --bin spider-ops
+mkdir -p node-data
+target/release/spider-ops init node-data/local-testnet 28600
+target/release/spider-ops run node-data/local-testnet target/release/spider-validator --with-gateway
 # in another terminal:
-python3 testnet/local_testnet.py status --directory node-data/local-testnet
-python3 testnet/local_testnet.py transfer --directory node-data/local-testnet --via-gateway
+target/release/spider-ops status node-data/local-testnet 1
 ```
 
 A full local release gate is `bash testnet/verify.sh` and a standalone isolated
 E2E gate is `python3 testnet/acceptance.py --directory node-data/acceptance-001`.
 Unresolved public Testnet and mainnet blockers are documented in
 [`docs/TESTNET_RELEASE_GATES_20261124.md`](docs/TESTNET_RELEASE_GATES_20261124.md).
+
+### Native Rust gateway migration (stage 01)
+
+The experimental Identity lab now launches `spider-identity-gateway` (Rust) by default. Build it alongside the validator with `cargo build --release --bin spider-validator --bin spider-identity-gateway`. The original Python gateway is retained as a parity/rollback reference. See [Stage 01 contract and acceptance](docs/NATIVE_RUST_STAGE_01.md). No public Mainnet activation or real SPD is authorized by this change.
+
+### Native Rust gateway migration (stage 02)
+
+The local Devnet supervisor now launches `spider-wallet-gateway` by default when `--with-gateway` is selected. Build both binaries as shown above. Existing private SQLite queues are reused; stop the legacy service before switching. The original Python implementation remains an independent compatibility reference. See [Stage 02 contract and acceptance](docs/NATIVE_RUST_STAGE_02.md). No Mainnet activation or monetary protocol changes.
+
+### Native Rust Architecture 03 + 04
+
+The native `spider-mtls-relay` preserves the existing Devnet one-frame TLS bridge protocol; the original Python relay remains a compatibility oracle. `spider-ops` provisions/checks/runs the local Devnet and compares local certified RPC commitments; `spider-issuance-check prepare` builds offline candidates with the original proof format. See [cumulative migration and acceptance](docs/NATIVE_RUST_STAGE_03_04.md). The ZIP Installer must first resolve the Cargo lock and run all native tests. Test harnesses and offline research transports remain independent Python references. No real issuance or deployment is authorized.

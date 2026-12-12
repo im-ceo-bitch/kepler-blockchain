@@ -77,7 +77,8 @@ private validator does NOT provide encrypted, authenticated Internet P2P.
 sudo install -d -m 700 -o "$(id -un)" /var/lib/spider-wallet-devnet
 python3 -c 'import secrets; print(secrets.token_hex(32))' > /var/lib/spider-wallet-devnet/token
 chmod 600 /var/lib/spider-wallet-devnet/token
-python3 gateway/spider_wallet_gateway.py \
+cargo build --locked --release --bin spider-wallet-gateway
+target/release/spider-wallet-gateway \
   --token-file /var/lib/spider-wallet-devnet/token \
   --db /var/lib/spider-wallet-devnet/pending.sqlite3 \
   --listen-port 29080 --read-port 28982 --submit-port 28981
@@ -86,7 +87,7 @@ python3 gateway/spider_wallet_gateway.py \
 Replace `wallet-devnet.example.com` in `gateway/Caddyfile.example` with your
 host. Configure HTTPS DNS and Caddy; reverse proxy only to `127.0.0.1:29080`.
 Ensure ports 28981, 28982, 29080 and the validator gossip ports are **not**
-open to the Internet. Put the Python gateway and Caddy under your service
+open to the Internet. Put the Rust wallet gateway and Caddy under your service
 manager for automatic restart. The gateway token is a per-device DEVNET secret,
 provisioned securely to the iPhone Keychain; never hardcode it into the binary,
 include it in screenshots or commit it to GitHub. Rotate on exposure.

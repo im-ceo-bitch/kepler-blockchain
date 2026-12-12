@@ -413,6 +413,9 @@ def run(directory: Path, binary: Path, *, with_gateway: bool = False) -> None:
     binary = binary.expanduser().absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f'validator binary unavailable: {binary}; run cargo build --release --bin spider-validator')
+    gateway_binary = binary.with_name('spider-wallet-gateway')
+    if with_gateway and (not gateway_binary.is_file() or not os.access(gateway_binary, os.X_OK)):
+        raise ValueError(f'native wallet gateway unavailable: {gateway_binary}; build --bin spider-wallet-gateway')
     # A second supervisor on the same journals is a double-signing hazard.
     # POSIX advisory lease; never proceed if it is already held or symlinked.
     import fcntl
@@ -441,7 +444,7 @@ def run(directory: Path, binary: Path, *, with_gateway: bool = False) -> None:
             public = check_instance(directory)
             log = (directory / 'logs' / 'wallet-gateway.log').open('ab')
             logs.append(log)
-            process = subprocess.Popen([sys.executable, str(ROOT / 'gateway' / 'spider_wallet_gateway.py'),
+            process = subprocess.Popen([str(gateway_binary),
                                         '--listen-port', str(public['gateway_port']),
                                         '--read-port', str(public['wallet_ports'][0]),
                                         '--submit-port', str(public['tx_ports'][0]),

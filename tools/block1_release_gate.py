@@ -105,7 +105,47 @@ def read_manifest(digest_file: Path) -> dict[str, str]:
     return parsed
 
 
-def verify(root: Path = ROOT) -> None:
+# Stage 01–04 explicitly introduces these six direct dependencies. All older
+# Cargo.toml bytes and every non-Cargo historical digest remain frozen.
+NATIVE_CARGO_LINES = (
+    b'subtle = "2.6.1"\n',
+    b'rusqlite = { version = "=0.32.1", features = ["bundled"] }\n',
+    b'rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }\n',
+    b'rustls-pemfile = "2.2"\n',
+    b'getrandom = "0.2.17"\n',
+    b'ctrlc = { version = "3.4", features = ["termination"] }\n',
+)
+
+def verify_native_cargo(root: Path, historical: dict[str, str], *, require_resolved_lock: bool) -> None:
+    raw = (root / 'Cargo.toml').read_bytes()
+    stripped = raw
+    for line in NATIVE_CARGO_LINES:
+        if stripped.count(line) != 1:
+            raise AssertionError(f'missing or duplicate reviewed dependency line: {line!r}')
+        stripped = stripped.replace(line, b'', 1)
+    if hashlib.sha256(stripped).hexdigest() != historical['Cargo.toml']:
+        raise AssertionError('Cargo manifest differs outside reviewed native dependencies')
+    manifest = tomllib.loads(raw.decode('utf-8'))
+    old = tomllib.loads(stripped.decode('utf-8'))
+    additions = tomllib.loads(b''.join(NATIVE_CARGO_LINES).decode('utf-8'))
+    if manifest['dependencies'] != old['dependencies'] | additions:
+        raise AssertionError('unexpected dependency configuration')
+    lock = tomllib.loads((root / 'Cargo.lock').read_text(encoding='utf-8'))
+    packages = lock['package']
+    roots = [p for p in packages if p['name'] == 'spider-chain']
+    if len(roots) != 1 or roots[0]['version'] != EXPECTED_VERSION or 'source' in roots[0]:
+        raise AssertionError('native lock root mismatch')
+    if require_resolved_lock and {d.split()[0] for d in roots[0].get('dependencies', [])} != set(manifest['dependencies']):
+        raise AssertionError('native Cargo.lock not resolved; run cargo check before the release gate')
+    for package in packages:
+        if package is roots[0]:
+            continue
+        if package.get('source') != 'registry+https://github.com/rust-lang/crates.io-index' or not re.fullmatch(r'[a-f0-9]{64}', package.get('checksum', '')):
+            raise AssertionError(f'unreviewed lock source: {package["name"]}')
+    # Cargo resolves/checks exact registry checksums before running this gate.
+
+
+def verify(root: Path = ROOT, *, require_resolved_lock: bool = True) -> None:
     actual_paths = required_paths(root)
     if not actual_paths:
         raise AssertionError('empty source set')
@@ -125,10 +165,13 @@ def verify(root: Path = ROOT) -> None:
         source = root / name
         if not source.is_file() or source.is_symlink():
             raise AssertionError(f'not a regular baseline file: {name}')
+        if name in {'Cargo.toml', 'Cargo.lock'}:
+            continue  # Explicitly checked below, not re-baselined.
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
         if digest != expected:
             raise AssertionError(f'SHA-256 mismatch: {name}: expected {expected} actual {digest}')
 
+    verify_native_cargo(root, historical, require_resolved_lock=require_resolved_lock)
     cargo = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
     cargo_lock = tomllib.loads((root / 'Cargo.lock').read_text(encoding='utf-8'))
     packages = [p for p in cargo_lock['package'] if p['name'] == 'spider-chain']
@@ -142,7 +185,9 @@ def verify(root: Path = ROOT) -> None:
     for evidence in ('NOT production ready', 'no live finality'):
         if evidence not in (root / 'src/lib.rs').read_text(encoding='utf-8'):
             raise AssertionError(f'missing devnet-only boundary: {evidence}')
-    print(f'PASS Spider Block 01 integrity: {len(parsed)} files, SHA-256, Cargo and release identity')
+    print(f'PASS Spider Block 01 integrity: {len(parsed)-2} frozen files, reviewed Cargo manifest and release identity')
+    if not require_resolved_lock:
+        print('PARTIAL: new Cargo lock resolution still required; not a release pass')
     print('SCOPE: reproducible local baseline; does not constitute a digital signature, Rust build or security audit')
 
 

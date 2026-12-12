@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Loopback-only authenticated gateway for the experimental identity network.
+Legacy independent reference for parity tests; the lab supervisor now starts
+the native Rust binary. Do not run both on the same port.
 TLS must be terminated by a trusted, separately configured reverse proxy.
 No wallet/payment routes or private keys. Admission limits are not consensus rules.
 """

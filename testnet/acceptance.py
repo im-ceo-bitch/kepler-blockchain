@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in native Rust four-validator local testnet acceptance test.
 
-Run AFTER cargo build --locked --release --bin spider-validator. Creates new
+Run AFTER cargo build --locked --release --bin spider-validator --bin spider-wallet-gateway. Creates new
 random test-only identities, starts real Rust BFT validator processes, verifies
 certified heights and signed asset transfer via authenticated wallet gateway,
 restarts ALL four processes preserving on-disk journals, verifies receipts,

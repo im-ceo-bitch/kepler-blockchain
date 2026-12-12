@@ -5,7 +5,7 @@ Does not modify existing Spider Devnet. Requires Python cryptography.
 import argparse
 import json
 import time
-import os, sys, secrets, subprocess, signal, fcntl
+import os, secrets, subprocess, signal, fcntl
 from pathlib import Path
 from urllib.request import Request, urlopen
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -84,10 +84,14 @@ def register(directory, node):
     print(json.dumps({'http_status':code,'identity_id':identity,'response':response,'note':'202 is local queue acceptance only. Verify certified evidence and snapshot separately.'},indent=2))
 
 
-def run(directory,binary):
+def run(directory,binary,gateway_binary=None):
     """Foreground lab supervisor; never opens public sockets or modifies legacy network."""
     directory=assert_instance_dir(directory); binary=binary.expanduser().absolute()
     if not binary.is_file() or not os.access(binary,os.X_OK): raise ValueError('build spider-validator first')
+    gateway_binary = (gateway_binary.expanduser().absolute() if gateway_binary is not None
+                      else binary.with_name('spider-identity-gateway'))
+    if not gateway_binary.is_file() or not os.access(gateway_binary,os.X_OK):
+        raise ValueError('build spider-identity-gateway first; no automatic Python fallback')
     public=json.loads((directory/'network.json').read_text()); base=public['base_port']
     if public['chain_id']!=CHAIN or not 1024<=base<=65505: raise ValueError('wrong lab network')
     private=directory/'private'; logs=directory/'logs'; logs.mkdir(mode=0o700,exist_ok=True)
@@ -104,8 +108,7 @@ def run(directory,binary):
             log=(logs/f'validator-{i}.log').open('ab');handles.append(log)
             children.append(subprocess.Popen([str(binary),str(private/f'validator-{i}.json')],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True))
         log=(logs/'identity-gateway.log').open('ab');handles.append(log)
-        script=Path(__file__).resolve().parents[1]/'gateway'/'identity_lab_gateway.py'
-        children.append(subprocess.Popen([sys.executable,str(script),'--listen',str(base+30),'--read-port',str(base+20),'--submit-port',str(base+10),'--token-file',str(private/'gateway.token')],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True))
+        children.append(subprocess.Popen([str(gateway_binary),'--listen',str(base+30),'--read-port',str(base+20),'--submit-port',str(base+10),'--token-file',str(private/'gateway.token')],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,close_fds=True))
         print(f'Identity lab only: loopback gateway 127.0.0.1:{base+30}; trusted pins: {directory / "network.json"}',flush=True)
         while True:
             if any(p.poll() is not None for p in children): raise RuntimeError('child exited; inspect local logs')
@@ -125,9 +128,9 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest='action',required=True)
     p=sub.add_parser('init');p.add_argument('directory',type=Path);p.add_argument('--base-port',type=int,default=29300)
-    p=sub.add_parser('run');p.add_argument('directory',type=Path);p.add_argument('--binary',type=Path,default=Path('target/release/spider-validator'))
+    p=sub.add_parser('run');p.add_argument('directory',type=Path);p.add_argument('--binary',type=Path,default=Path('target/release/spider-validator'));p.add_argument('--gateway-binary',type=Path)
     p=sub.add_parser('register');p.add_argument('directory',type=Path);p.add_argument('--node',type=int,default=0)
     args=parser.parse_args()
     if args.action=='init': init(args.directory,args.base_port)
-    elif args.action=='run': run(args.directory,args.binary)
+    elif args.action=='run': run(args.directory,args.binary,args.gateway_binary)
     else: register(args.directory,args.node)

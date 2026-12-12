@@ -27,6 +27,14 @@ def main():
         with tempfile.TemporaryDirectory(prefix='spd-disposable-gate-') as d:
             path = Path(d)
             dump_private(path/'candidate.json',c); dump_private(path/'proofs.json',proofs)
+            dump_private(path/'spec.json',spec)
+            prep=[binary,'prepare','--spec',str(path/'spec.json'),'--out',str(path/'native.json')]
+            if mainnet: prep.append('--mainnet')
+            subprocess.run(prep,check=True,timeout=30)
+            assert json.loads((path/'native.json').read_text()) == c, 'native candidate differs from independent oracle'
+            assert subprocess.run(prep,capture_output=True,timeout=30).returncode != 0, 'native prepare overwrote a candidate'
+            subprocess.run([binary,str(path/'native.json'),str(path/'proofs.json')],check=True,timeout=30)
+
             subprocess.run([binary,str(path/'candidate.json'),str(path/'proofs.json')],check=True,timeout=30)
             bad = dict(proofs); bad[owner]='00'*64; dump_private(path/'bad.json',bad)
             if subprocess.run([binary,str(path/'candidate.json'),str(path/'bad.json')],capture_output=True,timeout=30).returncode == 0:

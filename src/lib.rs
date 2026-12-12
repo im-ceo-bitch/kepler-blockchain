@@ -73,3 +73,6 @@ pub mod secured_replay;
 // Durable round-zero rehearsal; not registered with the live node.
 pub mod secured_journal;
 pub mod secured_reactor;
+
+// Native loopback gateway foundation (Rust migration stage 01).
+pub mod gateway;

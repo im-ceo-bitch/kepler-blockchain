@@ -6,7 +6,7 @@
 
 ## Минимальные требования
 
-- Linux/macOS с Rust stable (`cargo`, `rustc`), Python 3.11+, OpenSSL; для Windows используйте WSL2/Linux. Требуется свободный диапазон localhost-портов 28600–28640.
+- Linux/macOS с Rust stable (не ниже 1.89 для файловой блокировки), OpenSSL; Python 3.11+ нужен независимым тестам, а не нативному Devnet-супервизору; для Windows используйте WSL2/Linux. Требуется свободный диапазон localhost-портов 28600–28640.
 - Python-зависимость `cryptography` из `gateway/requirements-ci.txt`.
 - Вести все тесты без реальных криптовалют и пользовательских приватных ключей. Все новые `.seed`, `.json`, `.sqlite3` хранятся в `node-data/` (исключено через `.gitignore`). **Не коммитить конфиги валидаторов или ключи.**
 
@@ -15,10 +15,10 @@
 Из корня репозитория:
 
 ```bash
-python3 -m pip install -r gateway/requirements-ci.txt
-cargo build --locked --release --bin spider-validator
-python3 testnet/local_testnet.py init --directory node-data/local-testnet
-python3 testnet/local_testnet.py check --directory node-data/local-testnet
+cargo build --locked --release --bin spider-validator --bin spider-wallet-gateway --bin spider-ops
+mkdir -p node-data
+target/release/spider-ops init node-data/local-testnet 28600
+target/release/spider-ops check node-data/local-testnet
 ```
 
 `init` можно выполнить **только один раз** для этого пути. Он создаёт 4 уникальных Ed25519 ключа валидаторов, faucet и test recipient, genesis c test SPD, четыре выделенных хранилища и секрет gateway. `network.json` содержит только публичные поля. Genesis hash привязывает все валидаторы к одной исходной сети. Никогда не пересоздавайте ключи при перезапуске: запускайте существующие конфигурации и сохраняйте WAL.
@@ -26,13 +26,15 @@ python3 testnet/local_testnet.py check --directory node-data/local-testnet
 **Первый терминал** — запустить сеть в foreground; при Ctrl+C процессы останавливаются, состояние сохраняется:
 
 ```bash
-python3 testnet/local_testnet.py run --directory node-data/local-testnet --with-gateway
+target/release/spider-ops run node-data/local-testnet target/release/spider-validator --with-gateway
 ```
 
 **Второй терминал** — получить независимые certified statuses, отправить тестовый 1 SPD и дождаться одного и того же подтверждённого блока от всех четырёх валидаторов:
 
 ```bash
-python3 testnet/local_testnet.py status --directory node-data/local-testnet --min-height 2
+target/release/spider-ops status node-data/local-testnet 2
+# Независимый тестовый перевод (не рабочий серверный процесс):
+python3 -m pip install -r gateway/requirements-ci.txt
 python3 testnet/local_testnet.py transfer --directory node-data/local-testnet --via-gateway --amount-atomic 1000000000 --timeout 120
 ```
 
@@ -79,3 +81,7 @@ bash testnet/verify.sh
 - Нельзя обещать защиту от произвольного Byzantine-поведения, эксплуатационную доступность 24/7, корректную динамическую reconfiguration, SLA, стейкинг, реальную SPD, USDT, обмен/мосты или экономическую финальность.
 - Локальная тестовая скорость/количество блоков не является бенчмарком публичной сети.
 - `data/validator-*` и файлы с секретами не копировать и не использовать одновременно на разных машинах. Двойное использование signer key может нарушить безопасность. Supervisor использует эксклюзивную блокировку для защиты от случайного двойного запуска через эту утилиту.
+
+## Stage 04 — native operations
+
+`spider-ops run` использует тот же `private/supervisor.lock`, что и Python-лаборатория, останавливает дочерние процессы при штатном Ctrl+C/SIGTERM и не запускает Mainnet. На Linux для постоянного запуска используйте выделенный systemd unit/cgroup (`KillMode=control-group`), проверяйте отсутствие старых процессов перед повторным запуском. Не удаляйте WAL, не генерируйте заново ключи. При SIGKILL родителя дочерние процессы могут пережить супервизор; ручной перезапуск без проверки опасен. `status` сверяет RPC-свидетельства, не заменяя независимую проверку BFT-сертификатов. Python `transfer`, `acceptance`, Identity Lab, Mainnet rehearsal/preflight и независимые оракулы сохранены. См. `docs/NATIVE_RUST_STAGE_03_04.md`.

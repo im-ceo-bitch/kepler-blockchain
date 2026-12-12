@@ -136,3 +136,7 @@ cross-language binary gate, нативная сеть не выполнялис�
 
 ZIP `spider-update.zip` содержит только исходники, документацию и шаблон,
 без `.github`, без секретов, без внешней папки, без генерированных genesis.
+
+## Native prepare CLI (Stage 04)
+
+After verified installation and Cargo resolution, use `cargo build --locked --release --bin spider-issuance-check` then `target/release/spider-issuance-check prepare --spec SPEC --out NEW_CANDIDATE [--mainnet]`. The output format is identical to the Python reference; sign the exact possession proof message with separate externally controlled custody/validator keys, then run the existing `spider-issuance-check CANDIDATE PROOFS`. The command is offline and refuses overwrite. The candidate is never a live issuance authorization. Existing Python examples are retained as independent reference workflows.

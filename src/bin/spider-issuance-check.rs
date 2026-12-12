@@ -1,11 +1,11 @@
 //! Independent native checks of an OFFLINE issuance candidate. Never starts a node.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use spider_chain::{
     address, codec,
-    consensus::ValidatorSet,
+    consensus::{Validator, ValidatorSet},
     crypto,
     finality_gate::FinalityEvidence,
-    ledger::{Account, Genesis, Ledger, PRIVATE_SPD_PREFIX},
+    ledger::{Account, Asset, Genesis, Ledger, PRIVATE_SPD_PREFIX},
     monetary_journal::MonetaryJournal,
     monetary_policy as mp,
     monetary_replay::{MonetaryReplay, ReplayCheckpoint},
@@ -15,16 +15,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
-    io::Read,
+    io::{Read, Write},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Allocation {
     public_key: String,
     amount_atomic: u64,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
     timestamp_ms: u64,
@@ -34,7 +34,7 @@ struct Spec {
     allocations: Vec<Allocation>,
     validator_public_keys: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Candidate {
     status: String,
@@ -89,6 +89,172 @@ fn read(path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     }
     Ok(bytes)
 }
+/// Construct the same public offline candidate as the independent Python oracle.
+/// No signing key, node startup, live balance or issuance authority is accepted.
+fn prepare_candidate(s: Spec, mainnet: bool) -> Result<Candidate, Box<dyn Error>> {
+    if s.timestamp_ms == 0
+        || s.total_supply_atomic == 0
+        || s.owner_public_key == s.treasury_public_key
+        || s.allocations.is_empty()
+        || s.allocations.len() > 1024
+        || s.validator_public_keys.len() != 4
+    {
+        return Err("invalid offline issuance spec".into());
+    }
+    key(&s.owner_public_key)?;
+    key(&s.treasury_public_key)?;
+    let mut signers = BTreeSet::from([s.owner_public_key.clone()]);
+    let mut allocations = BTreeSet::new();
+    let mut accounts = BTreeMap::new();
+    let mut sum = 0u64;
+    for a in &s.allocations {
+        let pk = key(&a.public_key)?;
+        if a.amount_atomic == 0
+            || !allocations.insert(a.public_key.clone())
+            || accounts
+                .insert(
+                    address::from_public_key(&pk),
+                    Account {
+                        nonce: 0,
+                        balances: BTreeMap::from([(SPD.into(), a.amount_atomic)]),
+                    },
+                )
+                .is_some()
+        {
+            return Err("zero or duplicate allocation".into());
+        }
+        sum = sum.checked_add(a.amount_atomic).ok_or("supply overflow")?;
+        signers.insert(a.public_key.clone());
+    }
+    if sum != s.total_supply_atomic || !allocations.contains(&s.treasury_public_key) {
+        return Err("allocation/supply mismatch".into());
+    }
+    let mut members = Vec::new();
+    for v in &s.validator_public_keys {
+        key(v)?;
+        if !signers.insert(v.clone()) {
+            return Err("duplicate validator or custody overlap".into());
+        }
+        members.push(Validator {
+            public_key: v.clone(),
+            power: 1,
+        });
+    }
+    if mainnet
+        && (sum != mp::GENESIS_SUPPLY
+            || s.allocations.len() != 6
+            || s.allocations
+                .iter()
+                .enumerate()
+                .any(|(i, a)| a.amount_atomic != mp::allocation_amount(i))
+            || s.allocations[1].public_key != s.treasury_public_key)
+    {
+        return Err("M-01 allocation mismatch".into());
+    }
+    let mut genesis = Genesis {
+        chain_id: "offline-construction".into(),
+        timestamp_ms: s.timestamp_ms,
+        assets: vec![Asset {
+            id: SPD.into(),
+            decimals: SPD_DECIMALS,
+            initial_supply: sum,
+        }],
+        accounts,
+    };
+    let root = Ledger::from_genesis(genesis.clone())?.state_root();
+    genesis.chain_id = if mainnet {
+        spider_chain::ledger::mainnet_chain_id(s.timestamp_ms, &root)
+    } else {
+        spider_chain::ledger::private_spd_chain_id(s.timestamp_ms, &root)
+    };
+    let ledger = Ledger::from_genesis(genesis.clone())?;
+    let validators = ValidatorSet::new(
+        genesis.chain_id.clone(),
+        ledger.genesis_hash.clone(),
+        members,
+    )?;
+    let set_hash = validators.hash();
+    let mut message = if mainnet {
+        b"SPIDER/MAINNET/M01/ISSUANCE-CANDIDATE/V1\0".to_vec()
+    } else {
+        b"SPIDER/PRIVATE-SPD/ISSUANCE-CANDIDATE/V1\0".to_vec()
+    };
+    for v in [
+        &genesis.chain_id,
+        &ledger.genesis_hash,
+        &set_hash,
+        &s.owner_public_key,
+        &s.treasury_public_key,
+    ] {
+        codec::push_str(&mut message, v);
+    }
+    if mainnet {
+        for a in &s.allocations {
+            codec::push_str(&mut message, &a.public_key);
+        }
+    }
+    Ok(Candidate {
+        status: if mainnet {
+            "MAINNET_POLICY_CANDIDATE_NOT_ACTIVATED"
+        } else {
+            "OFFLINE_CANDIDATE_NO_LIVE_ISSUANCE"
+        }
+        .into(),
+        spec: s,
+        genesis,
+        genesis_hash: ledger.genesis_hash,
+        genesis_state_root: root,
+        validators,
+        validator_set_hash: set_hash,
+        proof_message_hex: hex::encode(message),
+        required_signers: signers.into_iter().collect(),
+    })
+}
+fn write_candidate(path: &str, c: &Candidate) -> Result<(), Box<dyn Error>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let bytes = serde_json::to_vec_pretty(c)?;
+    let mut file = opts.open(path)?;
+    file.write_all(&bytes)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+fn prepare_command(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut spec = None;
+    let mut out = None;
+    let mut mainnet = false;
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--spec" if spec.is_none() => spec = Some(args.next().ok_or("missing spec path")?),
+            "--out" if out.is_none() => out = Some(args.next().ok_or("missing output path")?),
+            "--mainnet" if !mainnet => mainnet = true,
+            _ => {
+                return Err(
+                    "usage: spider-issuance-check prepare --spec SPEC --out NEW_FILE [--mainnet]"
+                        .into(),
+                )
+            }
+        }
+    }
+    let c = prepare_candidate(
+        serde_json::from_slice(&read(spec.ok_or("--spec required")?)?)?,
+        mainnet,
+    )?;
+    write_candidate(out.ok_or("--out required")?, &c)?;
+    println!(
+        "{}",
+        serde_json::json!({"status":c.status,"chain_id":c.genesis.chain_id,"genesis_hash":c.genesis_hash,"required_signers":c.required_signers,"live_issuance_authorized":false})
+    );
+    Ok(())
+}
+
 struct VerifiedMainnet {
     replay: MonetaryReplay,
     legacy_chain_id: String,
@@ -312,8 +478,11 @@ fn secured_wallet_view(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|v| v == "prepare") {
+        return prepare_command(&args[2..]);
+    }
     if !(3..=9).contains(&args.len()) {
-        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--preview-signed-funding <funding-terms.json> | --describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --secured-wallet-view <draft-policy.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address> | --signed-funded-wallet-view <signed-funding.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address>]".into());
+        return Err("usage: spider-issuance-check <candidate.json> <proofs.json> [--describe-rehearsal | <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --verify-equivocation <two-votes.json> | --verify-journal <directory> <trusted-max-ms> <trusted-checkpoint.json> | --import-journal <new-directory> <evidence.json> <trusted-max-ms> <trusted-checkpoint.json> | --secured-wallet-view <draft-policy.json> <secured-evidence.json> <trusted-max-ms> <trusted-checkpoint.json> <address>]".into());
     }
     let replay = check(
         serde_json::from_slice(&read(&args[1])?)?,
@@ -323,85 +492,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let verified = replay.ok_or("M-01 candidate required for rehearsal")?;
-    // Read-only preview: returns signing bytes, never creates a usable node.
-    if args.len() == 5 && args[3] == "--preview-signed-funding" {
-        use spider_chain::secured_replay::{GenesisFunding, SecuredReplay};
-        use spider_chain::security_rehearsal::{DraftPolicy, TimedTerms};
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FundingPreview {
-            policy: DraftPolicy,
-            community_unlock_atomic: u64,
-            bond_per_validator_atomic: u64,
-            terms: TimedTerms,
-        }
-
-        let draft: FundingPreview = serde_json::from_slice(&read(&args[4])?)?;
-        let plan = GenesisFunding {
-            community_unlock_atomic: draft.community_unlock_atomic,
-            bond_per_validator_atomic: draft.bond_per_validator_atomic,
-        };
-        let (checkpoint, message) = SecuredReplay::preview_signed_funding(
-            verified.legacy_chain_id,
-            verified.genesis_ms,
-            verified.roles,
-            &verified.original_set,
-            &verified.message,
-            draft.policy,
-            plan,
-            draft.terms,
-        )?;
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "OFFLINE_SIGNING_PREVIEW_ONLY",
-                "checkpoint": checkpoint,
-                "signing_message_hex": hex::encode(message),
-                "live_issuance_authorized": false
-            })
-        );
-        return Ok(());
-    }
-    // Distinct signed-funded rehearsal: the old command never accepts these terms.
-    if args.len() == 9 && args[3] == "--signed-funded-wallet-view" {
-        use spider_chain::secured_replay::{GenesisFunding, SecuredEvidence, SecuredReplay};
-        use spider_chain::security_rehearsal::{Approval, DraftPolicy, TimedTerms};
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct SignedFundingSpec {
-            policy: DraftPolicy,
-            community_unlock_atomic: u64,
-            bond_per_validator_atomic: u64,
-            terms: TimedTerms,
-            approvals: Vec<Approval>,
-        }
-
-        let funding: SignedFundingSpec = serde_json::from_slice(&read(&args[4])?)?;
-        let records: Vec<SecuredEvidence> = serde_json::from_slice(&read(&args[5])?)?;
-        let bound: u64 = args[6].parse()?;
-        let expected: ReplayCheckpoint = serde_json::from_slice(&read(&args[7])?)?;
-        let plan = GenesisFunding {
-            community_unlock_atomic: funding.community_unlock_atomic,
-            bond_per_validator_atomic: funding.bond_per_validator_atomic,
-        };
-        let secured = SecuredReplay::new_signed_funding(
-            verified.legacy_chain_id,
-            verified.genesis_ms,
-            verified.roles,
-            &verified.original_set,
-            &verified.message,
-            funding.policy,
-            plan,
-            funding.terms,
-            &funding.approvals,
-        )?;
-        let mut view = secured_wallet_view(secured, &records, bound, &expected, &args[8])?;
-        view["status"] = serde_json::json!("OFFLINE_SIGNED_FUNDED_REHEARSAL_ONLY");
-        println!("{view}");
-        return Ok(());
-    }
     if args.len() == 9 && args[3] == "--secured-wallet-view" {
         use spider_chain::secured_replay::{SecuredEvidence, SecuredReplay};
         use spider_chain::security_rehearsal::DraftPolicy;
@@ -614,5 +704,88 @@ mod wallet_tests {
         assert!(secured_wallet_view(model.clone(), &[], bound, &wrong, &founder).is_err());
         assert!(secured_wallet_view(model.clone(), &[], bound - 1, &pin, &founder).is_err());
         assert!(secured_wallet_view(model, &[], bound, &pin, "spider1invalid").is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_prepare_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    fn fixture(mainnet: bool) -> (Spec, BTreeMap<String, SigningKey>) {
+        let keys: Vec<_> = (1..=11u8)
+            .map(|i| {
+                let mut seed = [i; 32];
+                seed[0] = 123;
+                SigningKey::from_bytes(&seed)
+            })
+            .collect();
+        let public: Vec<_> = keys
+            .iter()
+            .map(|k| hex::encode(k.verifying_key().to_bytes()))
+            .collect();
+        let amounts = if mainnet {
+            (0..6).map(mp::allocation_amount).collect::<Vec<_>>()
+        } else {
+            vec![1000000000, 1]
+        };
+        let allocations = amounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Allocation {
+                public_key: public[i + 1].clone(),
+                amount_atomic: *a,
+            })
+            .collect();
+        let spec = Spec {
+            timestamp_ms: 1800000000000,
+            total_supply_atomic: amounts.iter().sum(),
+            owner_public_key: public[0].clone(),
+            treasury_public_key: public[if mainnet { 2 } else { 1 }].clone(),
+            allocations,
+            validator_public_keys: public[7..11].to_vec(),
+        };
+        (spec, public.into_iter().zip(keys).collect())
+    }
+    #[test]
+    fn native_prepare_matches_independent_python_and_checks_possession() {
+        for mainnet in [false, true] {
+            let (spec, keys) = fixture(mainnet);
+            let oracle_input = serde_json::to_vec(&spec).unwrap();
+            let c = prepare_candidate(spec, mainnet).unwrap();
+            let mut child=Command::new("python3").current_dir(env!("CARGO_MANIFEST_DIR")).args(["-c","import json,sys; sys.path.insert(0,'testnet'); from private_spd import build; print(json.dumps(build(json.load(sys.stdin), mainnet=sys.argv[1]=='true')))",if mainnet {"true"} else {"false"}]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("Python reference oracle required for CI");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&oracle_input)
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success());
+            let expected: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(serde_json::to_value(&c).unwrap(), expected);
+            let message = hex::decode(&c.proof_message_hex).unwrap();
+            let proofs = c
+                .required_signers
+                .iter()
+                .map(|pk| (pk.clone(), hex::encode(crypto::sign(&keys[pk], &message))))
+                .collect();
+            assert_eq!(check(c, proofs).unwrap().is_some(), mainnet);
+        }
+    }
+    #[test]
+    fn native_prepare_refuses_weak_duplicate_and_wrong_m01_allocation() {
+        let (mut s, _) = fixture(false);
+        s.owner_public_key = "00".repeat(32);
+        assert!(prepare_candidate(s, false).is_err());
+        let (mut s, _) = fixture(false);
+        s.validator_public_keys[0] = s.owner_public_key.clone();
+        assert!(prepare_candidate(s, false).is_err());
+        let (mut s, _) = fixture(true);
+        s.allocations.swap(0, 1);
+        assert!(prepare_candidate(s, true).is_err());
     }
 }
