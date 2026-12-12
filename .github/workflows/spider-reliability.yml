@@ -1,0 +1,48 @@
+name: Spider Chain - Local reliability
+on:
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: 'Controlled load duration (seconds)'
+        type: choice
+        options: ['300', '1800', '3600']
+        default: '300'
+permissions:
+  contents: read
+concurrency:
+  group: spider-local-reliability-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  reliability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install independent test dependencies
+        run: python3 -m pip install -r gateway/requirements-ci.txt
+      - name: Locked build and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --all-targets
+          cargo test --locked --all-targets -- --test-threads=1
+          cargo clippy --locked --all-targets
+      - name: Local four-validator reliability gate
+        env:
+          SPIDER_SOAK_SECONDS: ${{ inputs.soak_seconds }}
+        run: bash testnet/reliability_gate.sh
+      - name: Upload only structured test reports (never keys, logs or databases)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-reliability-report
+          path: node-data/reliability-*/reliability.json
+          if-no-files-found: warn
+          retention-days: 14
