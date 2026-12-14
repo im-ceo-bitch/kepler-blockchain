@@ -1,114 +1,194 @@
 name: Spider Secure Cloud — unsigned Linux candidate
 on:
   workflow_dispatch:
-    inputs:
-      messenger_commit:
-        description: 'Reviewed full 40-character kepler-spider commit SHA'
-        required: true
-        type: string
-      sequence:
-        description: 'Monotonically increasing release sequence'
-        required: true
-        type: string
-      diagnostic_only:
-        description: 'Run only Messenger Rust tests (no runtime release)'
-        required: false
-        default: false
-        type: boolean
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
-      - name: Validate input
-        env:
-          MESSENGER_COMMIT: ${{ inputs.messenger_commit }}
-          SEQUENCE: ${{ inputs.sequence }}
+      - name: Check main branch and prepare diagnostics
+        id: prepare
         run: |
-          [[ "$MESSENGER_COMMIT" =~ ^[0-9a-f]{40}$ && "$SEQUENCE" =~ ^[1-9][0-9]{0,17}$ ]]
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/spider-diagnostics"
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Select the main branch for this workflow.'
+            exit 1
+          fi
+          [[ "$GITHUB_RUN_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]
+          echo "Release sequence: $GITHUB_RUN_NUMBER"
+          printf '### Spider Cloud candidate\n\nSequence: `%s` · attempt: `%s`\n\n' "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
       - name: Checkout blockchain
+        id: chain
+        if: steps.prepare.outcome == 'success'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           path: blockchain
           persist-credentials: false
-      - name: Checkout Messenger reviewed revision
+      - name: Checkout current Messenger main
+        id: messenger
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: ${{ github.repository_owner }}/kepler-spider
-          ref: ${{ inputs.messenger_commit }}
+          ref: refs/heads/main
           path: messenger
           persist-credentials: false
-      - name: Install build dependencies
+      - name: Record source commits and check update unpacking
+        id: revisions
+        if: ${{ !cancelled() && steps.chain.outcome == 'success' && steps.messenger.outcome == 'success' }}
         run: |
+          set -euo pipefail
+          chain_sha=$(git -C blockchain rev-parse HEAD)
+          messenger_sha=$(git -C messenger rev-parse HEAD)
+          [[ "$chain_sha" =~ ^[0-9a-f]{40}$ && "$messenger_sha" =~ ^[0-9a-f]{40}$ ]]
+          {
+            printf 'Blockchain commit: %s\nMessenger commit: %s\n' "$chain_sha" "$messenger_sha"
+          } | tee "$RUNNER_TEMP/spider-diagnostics/revisions.log"
+          printf 'Blockchain: `%s`\n\nMessenger: `%s`\n\n' "$chain_sha" "$messenger_sha" >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          shopt -s nullglob
+          pending=(blockchain/spider-update*.zip messenger/console-update*.zip)
+          if (( ${#pending[@]} )); then
+            printf 'Pending ZIP: %s\n' "${pending[@]}" | tee -a "$RUNNER_TEMP/spider-diagnostics/revisions.log"
+            echo '::error::An update ZIP is still present. The unpack workflow may not have completed. Diagnostics continue, candidate upload is blocked.'
+            failed=1
+          fi
+          if [[ "$messenger_sha" == 227ce83231ac1a0ef4d5d75dc958eb4dc04ce3c4 ]]; then
+            echo '::error::Messenger is still at the known pre-Relay-fix revision. Diagnostics continue, candidate upload is blocked.'
+            failed=1
+          fi
+          exit "$failed"
+      - name: Install Linux build dependencies
+        id: deps
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y build-essential binutils openssl pkg-config nginx gnupg
           rustup toolchain install stable --profile minimal
-          python3 -m venv "$RUNNER_TEMP/spider-venv"
-          "$RUNNER_TEMP/spider-venv/bin/pip" install -r blockchain/gateway/requirements-ci.txt
-      - name: Diagnose Messenger Rust tests only
-        if: inputs.diagnostic_only
-        shell: bash
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Install Python dependencies
+        id: python_deps
+        if: ${{ !cancelled() && steps.chain.outcome == 'success' }}
         run: |
           set -euo pipefail
-          umask 077
-          export RUSTFLAGS="--remap-path-prefix=$PWD/blockchain=/spider-chain --remap-path-prefix=$PWD/messenger=/spider-messenger"
-          export CARGO_INCREMENTAL=0
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/spider-diagnostic-target"
-          mkdir -p "$RUNNER_TEMP/spider-diagnostics"
-          cd messenger
-          cargo test --locked --manifest-path modules/spyder-communication/Cargo.toml --no-default-features --features transport --all-targets 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/messenger_rust_tests.log"
-      - name: Build locked candidate and run baseline checks
-        if: '!inputs.diagnostic_only'
-        env:
-          SEQUENCE: ${{ inputs.sequence }}
+          python3 -m venv "$RUNNER_TEMP/spider-venv"
+          "$RUNNER_TEMP/spider-venv/bin/pip" install -r blockchain/gateway/requirements-ci.txt
+      - name: Run original baseline and both release builds
+        id: baseline
+        if: ${{ !cancelled() && steps.chain.outcome == 'success' && steps.messenger.outcome == 'success' && steps.deps.outcome == 'success' && steps.python_deps.outcome == 'success' }}
         run: |
+          set -euo pipefail
           export PATH="$RUNNER_TEMP/spider-venv/bin:$PATH"
-          bash blockchain/tools/spider_cloud_build.sh "$PWD/blockchain" "$PWD/messenger" "$RUNNER_TEMP/spider-candidate" "$SEQUENCE"
-          python3 -m unittest discover -s blockchain/tests -p 'test_spider_cloud_*.py'
-      - name: Show failed baseline test details
-        if: failure() && !inputs.diagnostic_only
-        shell: bash
+          bash blockchain/tools/spider_cloud_build.sh "$PWD/blockchain" "$PWD/messenger" "$RUNNER_TEMP/spider-candidate" "$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/baseline-driver.log"
+      - name: Test all blockchain Rust targets without fail-fast
+        id: chain_tests
+        if: ${{ !cancelled() && steps.chain.outcome == 'success' && steps.deps.outcome == 'success' }}
         run: |
-          python3 - <<'PYTHON'
+          set -euo pipefail
+          export RUSTFLAGS="--remap-path-prefix=$PWD/blockchain=/spider-chain --remap-path-prefix=$PWD/messenger=/spider-messenger"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/spider-candidate/baseline/chain-target"
+          cd blockchain
+          cargo test --locked --all-targets --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/chain-all-targets.log"
+      - name: Test all Messenger transport Rust targets without fail-fast
+        id: messenger_tests
+        if: ${{ !cancelled() && steps.messenger.outcome == 'success' && steps.deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="--remap-path-prefix=$PWD/blockchain=/spider-chain --remap-path-prefix=$PWD/messenger=/spider-messenger"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/spider-candidate/baseline/messenger-target"
+          cd messenger
+          cargo test --locked --manifest-path modules/spyder-communication/Cargo.toml --no-default-features --features transport --all-targets --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/messenger-all-targets.log"
+      - name: Test Secure Cloud signing, migration and cutover tools
+        id: cloud_tests
+        if: ${{ !cancelled() && steps.chain.outcome == 'success' && steps.deps.outcome == 'success' && steps.python_deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/spider-venv/bin:$PATH"
+          cd blockchain
+          python3 -m unittest discover -s tests -p 'test_spider_cloud_*.py' -v 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/cloud-tests.log"
+      - name: Show baseline failure details and write complete summary
+        id: summary
+        if: ${{ !cancelled() }}
+        env:
+          PREPARE: ${{ steps.prepare.outcome }}
+          CHAIN_CHECKOUT: ${{ steps.chain.outcome }}
+          MESSENGER_CHECKOUT: ${{ steps.messenger.outcome }}
+          REVISIONS: ${{ steps.revisions.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+          PYTHON_DEPS: ${{ steps.python_deps.outcome }}
+          BASELINE: ${{ steps.baseline.outcome }}
+          CHAIN_TESTS: ${{ steps.chain_tests.outcome }}
+          MESSENGER_TESTS: ${{ steps.messenger_tests.outcome }}
+          CLOUD_TESTS: ${{ steps.cloud_tests.outcome }}
+        run: |
+          python3 - <<'PY'
           import json, os
           from pathlib import Path
-          base = Path(os.environ['RUNNER_TEMP']) / 'spider-candidate' / 'baseline'
+          temp = Path(os.environ['RUNNER_TEMP'])
+          diag = temp / 'spider-diagnostics'
+          diag.mkdir(exist_ok=True)
+          base = temp / 'spider-candidate' / 'baseline'
+          names = ('PREPARE', 'CHAIN_CHECKOUT', 'MESSENGER_CHECKOUT', 'REVISIONS', 'DEPS', 'PYTHON_DEPS', 'BASELINE', 'CHAIN_TESTS', 'MESSENGER_TESTS', 'CLOUD_TESTS')
+          steps = {name: os.environ.get(name) or 'not_run' for name in names}
+          checks = {}
           report = base / 'report.json'
           if report.is_file():
               checks = json.loads(report.read_text()).get('checks', {})
-              allowed = ('chain_python', 'messenger_integrity', 'inventory', 'provision', 'mailbox_sql', 'rust_version', 'chain_rust_tests', 'chain_release', 'messenger_rust_tests', 'messenger_release')
-              for name in allowed:
-                  if checks.get(name, {}).get('state') in ('failed', 'timeout', 'unavailable'):
-                      print('Failed check:', name)
-                      log = base / (name + '.log')
-                      if log.is_file():
-                          with log.open('rb') as handle:
-                              handle.seek(max(0, log.stat().st_size - 131072))
-                              lines = handle.read().decode('utf-8', errors='replace').splitlines()
-                          for line in lines[-180:]:
-                              print('  | ' + line)
-          else:
-              print('Baseline report not available; inspect the preceding build step.')
-          PYTHON
-      - name: Preserve test diagnostics on failure
-        if: failure()
+          lines = ['### Independent workflow checks', '', '| Check | Result |', '|---|---|']
+          lines += [f'| {name} | {state} |' for name, state in steps.items()]
+          lines += ['', '### Original baseline checks', '', '| Check | Result |', '|---|---|']
+          lines += [f'| {name} | {entry.get("state", "unknown")} |' for name, entry in checks.items()]
+          if not checks:
+              lines += ['| Baseline report | not available |']
+          lines += ['', 'Full logs: artifact `spider-diagnostics`. This is an unsigned Linux candidate, not production approval.', '']
+          summary = '\n'.join(lines)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write(summary + '\n')
+          (diag / 'summary.md').write_text(summary)
+          (diag / 'workflow-results.json').write_text(json.dumps({'steps': steps, 'baseline': checks, 'production_approved': False}, indent=2) + '\n')
+          print(summary)
+          for name in ('chain_python', 'messenger_integrity', 'inventory', 'provision', 'mailbox_sql', 'rust_version', 'chain_rust_tests', 'chain_release', 'messenger_rust_tests', 'messenger_release'):
+              if checks.get(name, {}).get('state') not in ('failed', 'timeout', 'unavailable'):
+                  continue
+              print(f'Failed baseline check: {name}', flush=True)
+              log = base / (name + '.log')
+              if log.is_file():
+                  # Full untruncated file is also retained as an artifact.
+                  with log.open('rb') as handle:
+                      handle.seek(max(0, log.stat().st_size - 262144))
+                      for line in handle.read().decode('utf-8', errors='replace').splitlines()[-300:]:
+                          print('  | ' + line)
+          PY
+      - name: Preserve all diagnostic reports even on failure
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: spider-test-diagnostics-${{ github.run_attempt }}
+          name: spider-diagnostics
           path: |
-            ${{ runner.temp }}/spider-diagnostics/messenger_rust_tests.log
+            ${{ runner.temp }}/spider-diagnostics/
             ${{ runner.temp }}/spider-candidate/baseline/*.log
             ${{ runner.temp }}/spider-candidate/baseline/report.json
           if-no-files-found: warn
           retention-days: 3
-      - name: Upload unsigned runtime and baseline metadata only
-        if: success() && !inputs.diagnostic_only
+      - name: Upload unsigned candidate only after all required checks pass
+        if: ${{ success() && steps.revisions.outcome == 'success' && steps.baseline.outcome == 'success' && steps.chain_tests.outcome == 'success' && steps.messenger_tests.outcome == 'success' && steps.cloud_tests.outcome == 'success' && steps.summary.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: spider-unsigned-${{ inputs.sequence }}
+          name: spider-unsigned-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/spider-candidate/spider-runtime.tar.gz
             ${{ runner.temp }}/spider-candidate/baseline/report.json
