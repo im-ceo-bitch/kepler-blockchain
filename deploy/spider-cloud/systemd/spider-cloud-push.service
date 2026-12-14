@@ -1,0 +1,51 @@
+[Unit]
+Description=Spider optional co-located APNs worker
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/spider-cloud/migration-approved
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+After=spider-cloud-mailbox.service
+Requires=spider-cloud-mailbox.service
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=4096
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+User=spider-mailbox
+Group=spider-mailbox
+StateDirectory=spider-cloud/push
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spider-cloud/push
+ExecStart=/opt/spider-cloud/current/bin/spyder-push /etc/spider-cloud/push.json
+ExecStartPre=/usr/bin/test -f /etc/spider-cloud/push.json
+ExecStartPre=/usr/bin/test -f /var/lib/spider-cloud/mailbox/mailbox.sqlite
+ReadOnlyPaths=/var/lib/spider-cloud/mailbox
+InaccessiblePaths=-/var/lib/spider-cloud/mailbox/key.protobuf -/var/lib/spider-cloud/mailbox/admission.hex
+MemoryHigh=128M
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

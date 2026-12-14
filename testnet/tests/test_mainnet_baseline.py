@@ -55,6 +55,35 @@ class MainnetBaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'missing or unsafe reviewed source'):
             gate.verify(self.root)
 
+    def test_cloud_tool_tampering(self):
+        for name in gate.CLOUD_FROZEN:
+            with self.subTest(name=name):
+                target = self.root / name
+                original = target.read_bytes()
+                try:
+                    target.write_bytes(original + b'\n# unauthorized change\n')
+                    with self.assertRaisesRegex(AssertionError, 'SHA-256 mismatch'):
+                        gate.verify(self.root)
+                finally:
+                    target.write_bytes(original)
+
+    def test_missing_cloud_tool(self):
+        (self.root / 'tools/spider_cloud_migrate.py').unlink()
+        with self.assertRaisesRegex(AssertionError, 'baseline file set drift'):
+            gate.verify(self.root)
+
+    def test_unknown_cloud_tool(self):
+        (self.root / 'tools/spider_cloud_unreviewed.py').write_text('# unexpected\n')
+        with self.assertRaisesRegex(AssertionError, 'baseline file set drift'):
+            gate.verify(self.root)
+
+    def test_symlink_cloud_tool(self):
+        target = self.root / 'tools/spider_cloud_release.py'
+        target.unlink()
+        target.symlink_to(ROOT / 'tools/spider_cloud_release.py')
+        with self.assertRaisesRegex(AssertionError, 'not a regular baseline file'):
+            gate.verify(self.root)
+
 
 if __name__ == '__main__':
     unittest.main()

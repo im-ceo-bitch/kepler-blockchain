@@ -1,0 +1,48 @@
+[Unit]
+Description=Spider private loopback validator %i
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/spider-cloud/migration-approved
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=4096
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+User=spider-v%i
+Group=spider-v%i
+StateDirectory=spider-cloud/validator-%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spider-cloud/validator-%i
+ExecStart=/opt/spider-cloud/current/bin/spider-validator /etc/spider-cloud/validator-%i.json
+ExecStartPre=/usr/bin/test -f /etc/spider-cloud/validator-%i.json
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=384M
+MemoryMax=640M
+
+[Install]
+WantedBy=multi-user.target

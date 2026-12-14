@@ -64,6 +64,16 @@ MAINNET_NEW_RUST = frozenset({
 })
 REVIEWED_PATHS = (BLOCK2_OWNED | IDENTITY_OWNED | MESSENGER_RUST_OWNED
                   | MAINNET_EVOLVED_LEGACY | MAINNET_NEW_RUST)
+# Secure Cloud 01–05: additive, exact SHA-256 pins for the five new
+# top-level Python tools. Historical manifests and unknown-file rejection
+# remain unchanged. Future edits require explicit review and new pins.
+CLOUD_FROZEN = {
+    'tools/spider_cloud_baseline.py': '0201a59f306a8343873c2f74a1e543343ca7e5c6a6c5a888ab052d02c76c3b00',
+    'tools/spider_cloud_cutover.py': 'ac6799871a9e0d371bc4e39b8880191bd7ecb5c9dbeb58a19e571ce7fc7797d9',
+    'tools/spider_cloud_migrate.py': '7f0eb03fb885e021c5d6e6e6480153321cd50ded9bbc7193b6380373d0eee33a',
+    'tools/spider_cloud_release.py': 'c9c3b190dfee7432fdcff243343a9f09855a03b2d254a0d3b1d7c1f6fcc6d9dc',
+    'tools/spider_cloud_restore.py': 'fe6ce089fcb311c1d1b57fa45ed63e548bca98e2b22d01224e7a9efded4964e0',
+}
 VALID_LINE = re.compile(r'([a-f0-9]{64})  ([A-Za-z0-9_./-]+)')
 
 
@@ -157,11 +167,14 @@ def verify(root: Path = ROOT, *, require_resolved_lock: bool = True) -> None:
                        if name not in MAINNET_EVOLVED_LEGACY}
     if parsed != expected_legacy:
         raise AssertionError('Mainnet baseline must preserve all remaining historical digests')
-    if actual_paths != set(parsed):
-        missing = sorted(actual_paths - parsed.keys())
-        stale = sorted(parsed.keys() - actual_paths)
+    if CLOUD_FROZEN.keys() & (parsed.keys() | REVIEWED_PATHS):
+        raise AssertionError("cloud baseline must be additive and disjoint")
+    frozen = parsed | CLOUD_FROZEN
+    if actual_paths != set(frozen):
+        missing = sorted(actual_paths - frozen.keys())
+        stale = sorted(frozen.keys() - actual_paths)
         raise AssertionError(f'baseline file set drift; missing={missing}; stale={stale}')
-    for name, expected in sorted(parsed.items()):
+    for name, expected in sorted(frozen.items()):
         source = root / name
         if not source.is_file() or source.is_symlink():
             raise AssertionError(f'not a regular baseline file: {name}')
@@ -185,7 +198,7 @@ def verify(root: Path = ROOT, *, require_resolved_lock: bool = True) -> None:
     for evidence in ('NOT production ready', 'no live finality'):
         if evidence not in (root / 'src/lib.rs').read_text(encoding='utf-8'):
             raise AssertionError(f'missing devnet-only boundary: {evidence}')
-    print(f'PASS Spider Block 01 integrity: {len(parsed)-2} frozen files, reviewed Cargo manifest and release identity')
+    print(f'PASS Spider Block 01 integrity: {len(parsed)-2} frozen legacy files + {len(CLOUD_FROZEN)} frozen cloud tools, reviewed Cargo manifest and release identity')
     if not require_resolved_lock:
         print('PARTIAL: new Cargo lock resolution still required; not a release pass')
     print('SCOPE: reproducible local baseline; does not constitute a digital signature, Rust build or security audit')

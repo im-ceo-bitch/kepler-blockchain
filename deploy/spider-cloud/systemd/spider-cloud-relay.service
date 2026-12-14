@@ -1,0 +1,47 @@
+[Unit]
+Description=Spider encrypted P2P relay
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/spider-cloud/migration-approved
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=4096
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+User=spider-relay
+Group=spider-relay
+StateDirectory=spider-cloud/relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spider-cloud/relay
+ExecStart=/opt/spider-cloud/current/bin/spyder-relay /var/lib/spider-cloud/relay/key.protobuf ${LISTEN_TCP} ${PUBLIC_TCP} ${LISTEN_QUIC}
+EnvironmentFile=/etc/spider-cloud/relay.env
+ExecStartPre=/usr/bin/test -f /var/lib/spider-cloud/relay/key.protobuf
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

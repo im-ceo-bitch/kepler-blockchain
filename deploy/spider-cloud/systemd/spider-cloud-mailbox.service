@@ -1,0 +1,50 @@
+[Unit]
+Description=Spider encrypted temporary mailbox
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/spider-cloud/migration-approved
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=4096
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+User=spider-mailbox
+Group=spider-mailbox
+StateDirectory=spider-cloud/mailbox
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spider-cloud/mailbox
+ExecStart=/opt/spider-cloud/current/bin/spyder-mailbox /var/lib/spider-cloud/mailbox/mailbox.sqlite /var/lib/spider-cloud/mailbox/key.protobuf /var/lib/spider-cloud/mailbox/admission.hex ${LISTEN_ADDRESS}
+EnvironmentFile=/etc/spider-cloud/mailbox.env
+ExecStartPre=/usr/bin/test -f /var/lib/spider-cloud/mailbox/mailbox.sqlite
+ExecStartPre=/usr/bin/test -f /var/lib/spider-cloud/mailbox/key.protobuf
+ExecStartPre=/usr/bin/test -f /var/lib/spider-cloud/mailbox/admission.hex
+InaccessiblePaths=-/etc/spider-cloud/push.json -/var/lib/spider-cloud/push
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

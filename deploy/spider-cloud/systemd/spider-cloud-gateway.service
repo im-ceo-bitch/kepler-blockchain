@@ -1,0 +1,49 @@
+[Unit]
+Description=Spider loopback identity gateway
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/spider-cloud/migration-approved
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=4096
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+User=spider-gateway
+Group=spider-gateway
+StateDirectory=spider-cloud/gateway
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spider-cloud/gateway
+ExecStart=/opt/spider-cloud/current/bin/spider-identity-gateway --listen ${GATEWAY_PORT} --read-port ${READ_PORT} --submit-port ${SUBMIT_PORT} --token-file /etc/spider-cloud/gateway.token
+EnvironmentFile=/etc/spider-cloud/gateway.env
+ExecStartPre=/usr/bin/test -f /etc/spider-cloud/gateway.token
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=128M
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
