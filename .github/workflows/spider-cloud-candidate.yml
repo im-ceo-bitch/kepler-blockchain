@@ -1,0 +1,62 @@
+name: Spider Secure Cloud — unsigned Linux candidate
+on:
+  workflow_dispatch:
+    inputs:
+      messenger_commit:
+        description: 'Reviewed full 40-character kepler-spider commit SHA'
+        required: true
+        type: string
+      sequence:
+        description: 'Monotonically increasing release sequence'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Validate input
+        env:
+          MESSENGER_COMMIT: ${{ inputs.messenger_commit }}
+          SEQUENCE: ${{ inputs.sequence }}
+        run: |
+          [[ "$MESSENGER_COMMIT" =~ ^[0-9a-f]{40}$ && "$SEQUENCE" =~ ^[1-9][0-9]{0,17}$ ]]
+      - name: Checkout blockchain
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: blockchain
+          persist-credentials: false
+      - name: Checkout Messenger reviewed revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ github.repository_owner }}/kepler-spider
+          ref: ${{ inputs.messenger_commit }}
+          token: ${{ secrets.SPIDER_MESSENGER_READ_TOKEN }}
+          path: messenger
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils openssl pkg-config nginx gnupg
+          rustup toolchain install stable --profile minimal
+          python3 -m venv "$RUNNER_TEMP/spider-venv"
+          "$RUNNER_TEMP/spider-venv/bin/pip" install -r blockchain/gateway/requirements-ci.txt
+      - name: Build locked candidate and run baseline checks
+        env:
+          SEQUENCE: ${{ inputs.sequence }}
+        run: |
+          export PATH="$RUNNER_TEMP/spider-venv/bin:$PATH"
+          bash blockchain/tools/spider_cloud_build.sh "$PWD/blockchain" "$PWD/messenger" "$RUNNER_TEMP/spider-candidate" "$SEQUENCE"
+          python3 -m unittest discover -s blockchain/tests -p 'test_spider_cloud_*.py'
+      - name: Upload unsigned runtime and baseline metadata only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: spider-unsigned-${{ inputs.sequence }}
+          path: |
+            ${{ runner.temp }}/spider-candidate/spider-runtime.tar.gz
+            ${{ runner.temp }}/spider-candidate/baseline/report.json
+          if-no-files-found: error
+          retention-days: 3
