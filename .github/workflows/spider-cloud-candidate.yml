@@ -58,13 +58,23 @@ jobs:
           printf 'Blockchain: `%s`\n\nMessenger: `%s`\n\n' "$chain_sha" "$messenger_sha" >> "$GITHUB_STEP_SUMMARY"
           failed=0
           shopt -s nullglob
-          pending=(blockchain/spider-update*.zip messenger/console-update*.zip)
+          # Match the actual ZIP Installer contracts. The blockchain installer
+          # accepts only spider-update.zip; archived named ZIPs are not queued.
+          pending=(messenger/console-update*.zip)
+          if [[ -e blockchain/spider-update.zip ]]; then
+            pending+=(blockchain/spider-update.zip)
+          fi
+          for archived in blockchain/spider-update*.zip; do
+            [[ "$archived" == blockchain/spider-update.zip ]] && continue
+            printf 'Historical/non-installer ZIP (not queued): %s\n' "$archived" | tee -a "$RUNNER_TEMP/spider-diagnostics/revisions.log"
+          done
           if (( ${#pending[@]} )); then
             printf 'Pending ZIP: %s\n' "${pending[@]}" | tee -a "$RUNNER_TEMP/spider-diagnostics/revisions.log"
             echo '::error::An update ZIP is still present. The unpack workflow may not have completed. Diagnostics continue, candidate upload is blocked.'
             failed=1
           fi
           if [[ "$messenger_sha" == 227ce83231ac1a0ef4d5d75dc958eb4dc04ce3c4 ]]; then
+            printf '%s\n' 'BLOCKER: Messenger is still at the known pre-Relay-fix revision. Install the Relay patch in kepler-spider/main.' | tee -a "$RUNNER_TEMP/spider-diagnostics/revisions.log"
             echo '::error::Messenger is still at the known pre-Relay-fix revision. Diagnostics continue, candidate upload is blocked.'
             failed=1
           fi
@@ -154,6 +164,9 @@ jobs:
           lines += [f'| {name} | {entry.get("state", "unknown")} |' for name, entry in checks.items()]
           if not checks:
               lines += ['| Baseline report | not available |']
+          revision_log = diag / 'revisions.log'
+          if revision_log.is_file():
+              lines += ['', '### Source revisions and ZIP installer status', '', '```text', revision_log.read_text().rstrip(), '```']
           lines += ['', 'Full logs: artifact `spider-diagnostics`. This is an unsigned Linux candidate, not production approval.', '']
           summary = '\n'.join(lines)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
