@@ -10,6 +10,11 @@ on:
         description: 'Monotonically increasing release sequence'
         required: true
         type: string
+      diagnostic_only:
+        description: 'Run only Messenger Rust tests (no runtime release)'
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -43,14 +48,64 @@ jobs:
           rustup toolchain install stable --profile minimal
           python3 -m venv "$RUNNER_TEMP/spider-venv"
           "$RUNNER_TEMP/spider-venv/bin/pip" install -r blockchain/gateway/requirements-ci.txt
+      - name: Diagnose Messenger Rust tests only
+        if: inputs.diagnostic_only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export RUSTFLAGS="--remap-path-prefix=$PWD/blockchain=/spider-chain --remap-path-prefix=$PWD/messenger=/spider-messenger"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/spider-diagnostic-target"
+          mkdir -p "$RUNNER_TEMP/spider-diagnostics"
+          cd messenger
+          cargo test --locked --manifest-path modules/spyder-communication/Cargo.toml --no-default-features --features transport --all-targets 2>&1 | tee "$RUNNER_TEMP/spider-diagnostics/messenger_rust_tests.log"
       - name: Build locked candidate and run baseline checks
+        if: '!inputs.diagnostic_only'
         env:
           SEQUENCE: ${{ inputs.sequence }}
         run: |
           export PATH="$RUNNER_TEMP/spider-venv/bin:$PATH"
           bash blockchain/tools/spider_cloud_build.sh "$PWD/blockchain" "$PWD/messenger" "$RUNNER_TEMP/spider-candidate" "$SEQUENCE"
           python3 -m unittest discover -s blockchain/tests -p 'test_spider_cloud_*.py'
+      - name: Show failed baseline test details
+        if: failure() && !inputs.diagnostic_only
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          base = Path(os.environ['RUNNER_TEMP']) / 'spider-candidate' / 'baseline'
+          report = base / 'report.json'
+          if report.is_file():
+              checks = json.loads(report.read_text()).get('checks', {})
+              allowed = ('chain_python', 'messenger_integrity', 'inventory', 'provision', 'mailbox_sql', 'rust_version', 'chain_rust_tests', 'chain_release', 'messenger_rust_tests', 'messenger_release')
+              for name in allowed:
+                  if checks.get(name, {}).get('state') in ('failed', 'timeout', 'unavailable'):
+                      print('Failed check:', name)
+                      log = base / (name + '.log')
+                      if log.is_file():
+                          with log.open('rb') as handle:
+                              handle.seek(max(0, log.stat().st_size - 131072))
+                              lines = handle.read().decode('utf-8', errors='replace').splitlines()
+                          for line in lines[-180:]:
+                              print('  | ' + line)
+          else:
+              print('Baseline report not available; inspect the preceding build step.')
+          PYTHON
+      - name: Preserve test diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: spider-test-diagnostics-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/spider-diagnostics/messenger_rust_tests.log
+            ${{ runner.temp }}/spider-candidate/baseline/*.log
+            ${{ runner.temp }}/spider-candidate/baseline/report.json
+          if-no-files-found: warn
+          retention-days: 3
       - name: Upload unsigned runtime and baseline metadata only
+        if: success() && !inputs.diagnostic_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: spider-unsigned-${{ inputs.sequence }}
