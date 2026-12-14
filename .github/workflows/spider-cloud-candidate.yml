@@ -34,7 +34,6 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/kepler-spider
           ref: ${{ inputs.messenger_commit }}
-          token: ${{ secrets.SPIDER_MESSENGER_READ_TOKEN }}
           path: messenger
           persist-credentials: false
       - name: Install build dependencies
